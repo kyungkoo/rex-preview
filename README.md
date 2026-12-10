@@ -14,7 +14,7 @@ graph LR
 - macOS와 Rex for Mac
 - `python3` (없으면 `xcode-select --install`)
 
-Chrome이나 Node는 필요 없습니다. mermaid.js는 설치할 때 한 번 내려받습니다.
+브라우저나 Node는 필요 없습니다. 렌더링은 macOS에 기본으로 있는 WebKit으로 하고, mermaid.js는 설치할 때 한 번 내려받습니다.
 
 ## 설치
 
@@ -50,9 +50,6 @@ Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 �
 
 렌더링한 PNG는 `$TMPDIR/rex-preview/png/`에 내용 해시 이름으로 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
 
-## 환경 변수
+## 플랫폼
 
-| 변수 | 설명 |
-|---|---|
-| `REX_PREVIEW_RENDERER=chrome` | WebKit 대신 headless Chrome으로 렌더링 |
-| `REX_PREVIEW_CHROME` | Chrome 실행 파일 경로 |
+렌더링은 각 플랫폼에 기본으로 있는 웹 엔진을 씁니다. 지금은 macOS(WebKit)만 지원하며, Windows(WebView2)와 Linux(WebKitGTK)는 같은 구조로 추가할 예정입니다.

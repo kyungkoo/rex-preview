@@ -276,7 +276,6 @@ def cmd_watch(args):
 
 # ---------------------------------------------------------------- terminal pane
 SHOT_SCALE = 2  # PNG is rendered at 2x the page size (x the display backing scale)
-CHROME = os.environ.get("REX_PREVIEW_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SHOT_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
 <body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">
 <pre class="mermaid">{src}</pre></div>
@@ -298,13 +297,6 @@ try {{
   document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);
 }} catch (e) {{ document.title = "ERR:" + (e.message || e); }}
 </script></body></html>"""
-
-
-def chrome(args, cwd):
-    return subprocess.run([CHROME, "--headless", "--disable-gpu", "--hide-scrollbars",
-                           f"--user-data-dir={os.path.join(OUT_DIR, 'chrome')}",
-                           "--virtual-time-budget=10000", *args],
-                          cwd=cwd, capture_output=True, text=True, timeout=60)
 
 
 WEBKIT_JS = r"""// osascript -l JavaScript render.js IN.html OUT.png
@@ -370,17 +362,17 @@ def render_webkit(page, png):
     return None if out.startswith("OK:") and os.path.exists(png) else (out.removeprefix("ERR:") or "WebKit failed")
 
 
-def render_chrome(page, png):
-    if not os.path.exists(CHROME):
-        return "Chrome not found"
-    d = os.path.dirname(page)
-    dom = chrome(["--dump-dom", "file://" + page], d).stdout
-    m = re.search(r"<title>(SIZE:(\d+)x(\d+)|ERR:([^<]*))</title>", dom)
-    if not m or m.group(4) is not None:
-        return html.unescape(m.group(4)) if m else "render failed (Chrome / network?)"
-    w, hgt = int(m.group(2)), int(m.group(3))
-    chrome([f"--force-device-scale-factor={2 * SHOT_SCALE}", f"--window-size={w},{hgt}", f"--screenshot={png}", "file://" + page], d)
-    return None if os.path.exists(png) else "screenshot failed"
+# One page renderer per platform: each loads an HTML page whose script sets the
+# title to SIZE:WxH (or ERR:message) and saves a PNG of that box, SHOT_SCALE times
+# its size. Windows (WebView2) and Linux (WebKitGTK) go here when supported.
+RENDERERS = {"darwin": render_webkit}
+
+
+def render_page(page, png):
+    fn = RENDERERS.get(sys.platform)
+    if fn is None:
+        return f"rendering is not supported on {sys.platform} yet"
+    return fn(page, png)
 
 
 def png_path(src):
@@ -391,8 +383,7 @@ def png_path(src):
 
 
 def render_png(src):
-    """Render one mermaid source to PNG, cached by content.
-    Uses macOS WebKit; falls back to headless Chrome (or forces it with REX_PREVIEW_RENDERER=chrome)."""
+    """Render one mermaid source to PNG with the platform's renderer, cached by content."""
     d = os.path.join(OUT_DIR, "png")
     stage_mermaid(d)
     png = png_path(src)
@@ -401,15 +392,8 @@ def render_png(src):
         return png, None
     with open(page, "w") as f:
         f.write(SHOT_HTML.format(src=html.escape(src)))
-    order = [render_chrome] if os.environ.get("REX_PREVIEW_RENDERER") == "chrome" else [render_webkit, render_chrome]
-    err = None
-    for fn in order:
-        err = fn(page, png)
-        if err is None:
-            return png, None
-        if "Parse error" in err or "Syntax error" in err:  # a bad diagram fails everywhere
-            break
-    return None, err
+    err = render_page(page, png)
+    return (png, None) if err is None else (None, err)
 
 
 def png_size(path):
