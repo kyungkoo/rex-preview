@@ -407,19 +407,26 @@ _MSG_EXTRACTORS = {
 }
 
 
+def _extract_message(line):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    fn = _MSG_EXTRACTORS.get(d.get("type"))
+    if fn is None:
+        return None
+    role, text, images = fn(d)
+    if role and (text or images):
+        return role, text, images
+    return None
+
+
 def session_messages(path):
     with open(path, errors="replace") as f:
         for line in f:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            fn = _MSG_EXTRACTORS.get(d.get("type"))
-            if fn is None:
-                continue
-            role, text, images = fn(d)
-            if role and (text or images):
-                yield role, text, images
+            msg = _extract_message(line)
+            if msg is not None:
+                yield msg
 
 
 def assistant_texts(path):
@@ -900,6 +907,8 @@ def cmd_worker():
     signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
     last_req = time.monotonic()
     try:
+        if sys.platform == "darwin" and os.path.exists(MERMAID_JS):
+            worker._ensure()
         while not stop[0]:
             now = time.monotonic()
             worker.maybe_idle_close(now)
@@ -949,6 +958,19 @@ def cmd_worker():
             os.remove(WORKER_SOCK)
         except OSError:
             pass
+
+
+def warm_worker_daemon():
+    if sys.platform != "darwin" or not os.path.exists(MERMAID_JS) or os.path.exists(WORKER_SOCK):
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_worker"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
 
 
 def render_via_daemon(src, png):
@@ -1090,27 +1112,70 @@ def _resolve_image_ref(ref, cwd):
     return path if os.path.isfile(path) else None
 
 
+_SESSION_ITEMS_CACHE = {}
+
+
+def _extract_item_group(role, text, inline, cwd):
+    refs = []
+    if role == "assistant":
+        refs += [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
+    refs += [(at, "image", p) for at, p in find_images(text, cwd)]
+    offset = len(text)
+    for kind, val in inline:
+        if kind == "b64image":
+            refs.append((offset, "b64image", val))
+        elif kind == "image_ref":
+            resolved = _resolve_image_ref(val, cwd)
+            if resolved:
+                refs.append((offset, "image", resolved))
+        offset += 1
+    if refs:
+        return role, [(kind, value) for _, kind, value in sorted(refs)]
+    return None
+
+
 def session_items(path):
-    cwd = session_cwd(path)
-    groups = []
-    for role, text, inline in session_messages(path):
-        refs = []
-        if role == "assistant":
-            refs += [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
-        refs += [(at, "image", p) for at, p in find_images(text, cwd)]
-        offset = len(text)
-        for kind, val in inline:
-            if kind == "b64image":
-                refs.append((offset, "b64image", val))
-            elif kind == "image_ref":
-                resolved = _resolve_image_ref(val, cwd)
-                if resolved:
-                    refs.append((offset, "image", resolved))
-            offset += 1
-        if refs:
-            groups.append((role, [(kind, value) for _, kind, value in sorted(refs)]))
-    return [SessionItem(role, a, len(groups), i, len(g), kind, value)
-            for a, (role, g) in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
+    try:
+        st = os.stat(path)
+    except OSError:
+        _SESSION_ITEMS_CACHE.pop(path, None)
+        return []
+    entry = _SESSION_ITEMS_CACHE.get(path)
+    if entry is None or entry["ino"] != st.st_ino or st.st_size < entry["offset"]:
+        entry = {"ino": st.st_ino, "offset": 0, "cwd": session_cwd(path), "groups": []}
+        _cache_set(_SESSION_ITEMS_CACHE, path, entry)
+    elif entry["cwd"] is None:
+        entry["cwd"] = session_cwd(path)
+
+    cwd = entry["cwd"]
+    groups = entry["groups"]
+    extra_groups = []
+    if st.st_size > entry["offset"]:
+        with open(path, "rb") as f:
+            f.seek(entry["offset"])
+            raw = f.read()
+        last_nl = raw.rfind(b"\n")
+        if last_nl != -1:
+            for line in raw[:last_nl + 1].decode("utf-8", errors="replace").splitlines():
+                msg = _extract_message(line)
+                if msg:
+                    g = _extract_item_group(*msg, cwd)
+                    if g:
+                        groups.append(g)
+            entry["offset"] += last_nl + 1
+            tail = raw[last_nl + 1:]
+        else:
+            tail = raw
+        if tail:
+            msg = _extract_message(tail.decode("utf-8", errors="replace"))
+            if msg:
+                g = _extract_item_group(*msg, cwd)
+                if g:
+                    extra_groups.append(g)
+
+    all_groups = groups + extra_groups if extra_groups else groups
+    return [SessionItem(role, a, len(all_groups), i, len(g), kind, value)
+            for a, (role, g) in enumerate(all_groups, 1) for i, (kind, value) in enumerate(g, 1)]
 
 
 MAX_IMAGE_PX = 2400
@@ -1401,6 +1466,7 @@ def cmd_view(args):
     tty.setcbreak(fd)
     out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
     out.flush()
+    warm_worker_daemon()
     # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
     settle_until = time.monotonic() + 0.06
     while time.monotonic() < settle_until:
