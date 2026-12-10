@@ -1281,19 +1281,108 @@ img.onerror = () => {{ document.title = "ERR:cannot load the SVG"; }};
 </script></body></html>"""
 
 
+def _parse_jpeg_size(f):
+    f.seek(2)
+    while True:
+        b = f.read(1)
+        while b == b"\xff":
+            b = f.read(1)
+        if not b:
+            return None
+        m = b[0]
+        if m in (0xD9, 0xDA, 0x00):
+            return None
+        if m == 0x01 or 0xD0 <= m <= 0xD7:
+            continue
+        raw_len = f.read(2)
+        if len(raw_len) < 2:
+            return None
+        seg_len = int.from_bytes(raw_len, "big")
+        if seg_len < 2:
+            return None
+        if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            sof = f.read(5)
+            if len(sof) < 5:
+                return None
+            h = int.from_bytes(sof[1:3], "big")
+            w = int.from_bytes(sof[3:5], "big")
+            return (w, h) if w > 0 and h > 0 else None
+        f.seek(seg_len - 2, os.SEEK_CUR)
+
+
+def _parse_image_size(path):
+    """Parse (width, height) from PNG, GIF, BMP, WebP, or JPEG headers without spawning sips."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(30)
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+                w = int.from_bytes(head[16:20], "big")
+                h = int.from_bytes(head[20:24], "big")
+                return (w, h) if w > 0 and h > 0 else None
+            if len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+                w = int.from_bytes(head[6:8], "little")
+                h = int.from_bytes(head[8:10], "little")
+                return (w, h) if w > 0 and h > 0 else None
+            if len(head) >= 22 and head[:2] == b"BM":
+                dib = int.from_bytes(head[14:18], "little")
+                if dib == 12:
+                    w = int.from_bytes(head[18:20], "little")
+                    h = int.from_bytes(head[20:22], "little")
+                    return (w, h) if w > 0 and h > 0 else None
+                if dib >= 40 and len(head) >= 26:
+                    w = int.from_bytes(head[18:22], "little", signed=True)
+                    h = abs(int.from_bytes(head[22:26], "little", signed=True))
+                    return (w, h) if w > 0 and h > 0 else None
+            if len(head) >= 25 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunk = head[12:16]
+                if chunk == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
+                    w = int.from_bytes(head[26:28], "little") & 0x3FFF
+                    h = int.from_bytes(head[28:30], "little") & 0x3FFF
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8L" and head[20] == 0x2F:
+                    bits = int.from_bytes(head[21:25], "little")
+                    w = (bits & 0x3FFF) + 1
+                    h = ((bits >> 14) & 0x3FFF) + 1
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8X" and len(head) >= 30:
+                    w = int.from_bytes(head[24:27], "little") + 1
+                    h = int.from_bytes(head[27:30], "little") + 1
+                    return (w, h) if w > 0 and h > 0 else None
+            if len(head) >= 2 and head[:2] == b"\xff\xd8":
+                return _parse_jpeg_size(f)
+    except OSError:
+        return None
+    return None
+
+
 def image_size(path):
+    parsed = _parse_image_size(path)
+    if parsed is not None:
+        return parsed
     r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path], capture_output=True, text=True)
     nums = re.findall(r"pixel(?:Width|Height): (\d+)", r.stdout)
     return tuple(map(int, nums)) if len(nums) == 2 else (0, 0)
 
 
 def convert_sips(src, dest):
+    import threading
     w, h = image_size(src)
     cmd = ["sips", "-s", "format", "png"]
     if max(w, h) > MAX_IMAGE_PX:
         cmd += ["-Z", str(MAX_IMAGE_PX)]
-    r = subprocess.run(cmd + [src, "--out", dest], capture_output=True, text=True)
-    return None if r.returncode == 0 and os.path.exists(dest) else (r.stderr.strip() or "cannot convert the image")
+    tmp = f"{dest}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+    try:
+        r = subprocess.run(cmd + [src, "--out", tmp], capture_output=True, text=True)
+        if r.returncode == 0 and os.path.exists(tmp):
+            os.replace(tmp, dest)
+            return None
+        return r.stderr.strip() or "cannot convert the image"
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 IMAGE_CONVERTERS = {"darwin": convert_sips}
@@ -1348,7 +1437,7 @@ def b64_image_png(data_uri, cache_dir, cached_only=False):
         return dest, None
     if cached_only:
         return None, None
-    import base64
+    import base64, threading
     header, _, b64 = data_uri.partition(",")
     if not b64:
         return None, "invalid inline image"
@@ -1361,16 +1450,25 @@ def b64_image_png(data_uri, cache_dir, cached_only=False):
         w = int.from_bytes(raw[16:20], "big")
         h_px = int.from_bytes(raw[20:24], "big")
         if max(w, h_px) <= MAX_IMAGE_PX:
-            with open(dest, "wb") as f:
-                f.write(raw)
-            return dest, None
+            tmp_png = f"{dest}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_png, "wb") as f:
+                    f.write(raw)
+                os.replace(tmp_png, dest)
+                return dest, None
+            finally:
+                try:
+                    if os.path.exists(tmp_png):
+                        os.remove(tmp_png)
+                except OSError:
+                    pass
     ext = "png"
     m = re.match(r"data:image/([A-Za-z0-9+.-]+)", header)
     if m:
         ext = m.group(1).split("+")[0].lower()
         if ext == "jpeg":
             ext = "jpg"
-    tmp = os.path.join(cache_dir, f"usr-{h}.raw.{ext}")
+    tmp = os.path.join(cache_dir, f"usr-{h}.{os.getpid()}.{threading.get_ident()}.raw.{ext}")
     try:
         with open(tmp, "wb") as f:
             f.write(raw)
@@ -1384,7 +1482,24 @@ def b64_image_png(data_uri, cache_dir, cached_only=False):
             pass
 
 
-def item_png(kind, value, cache_dir, cached_only=False):
+_ITEM_LOCKS = {}
+_ITEM_LOCKS_GUARD = None
+
+
+def _item_lock(key):
+    import threading
+    global _ITEM_LOCKS_GUARD
+    if _ITEM_LOCKS_GUARD is None:
+        _ITEM_LOCKS_GUARD = threading.Lock()
+    with _ITEM_LOCKS_GUARD:
+        lock = _ITEM_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ITEM_LOCKS[key] = lock
+        return lock
+
+
+def _item_png_uncached(kind, value, cache_dir, cached_only):
     if kind == "mermaid":
         png = png_path(value, cache_dir)
         if os.path.exists(png):
@@ -1393,6 +1508,67 @@ def item_png(kind, value, cache_dir, cached_only=False):
     if kind == "b64image":
         return b64_image_png(value, cache_dir, cached_only=cached_only)
     return image_png(value, cache_dir, cached_only=cached_only)
+
+
+def item_png(kind, value, cache_dir, cached_only=False):
+    if cached_only:
+        return _item_png_uncached(kind, value, cache_dir, True)
+    with _item_lock((kind, value, cache_dir)):
+        return _item_png_uncached(kind, value, cache_dir, False)
+
+
+class Prefetcher:
+    """Background single-worker prefetcher for adjacent session items."""
+
+    def __init__(self, render_fn=None):
+        import threading
+        self._render = render_fn or item_png
+        self._cond = threading.Condition()
+        self._pending = []
+        self._in_flight = None
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def schedule(self, items, idx, cache_dir):
+        if not items:
+            return
+        targets = []
+        for j in (idx + 1, idx - 1):
+            if 0 <= j < len(items):
+                it = items[j]
+                png, err = self._render(it.kind, it.value, cache_dir, cached_only=True)
+                if png is None and err is None:
+                    targets.append((it.kind, it.value, cache_dir))
+        with self._cond:
+            if self._stopped:
+                return
+            self._pending = [t for t in targets if t != self._in_flight]
+            if self._pending:
+                self._cond.notify()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._stopped and not self._pending:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                key = self._pending.pop(0)
+                self._in_flight = key
+            try:
+                self._render(*key)
+            except Exception:
+                pass
+            finally:
+                with self._cond:
+                    self._in_flight = None
+
+    def stop(self):
+        with self._cond:
+            self._stopped = True
+            self._pending.clear()
+            self._cond.notify_all()
 
 
 CSI_U = re.compile(r"^\x1b\[([0-9:]+)(?:;([0-9:]*))?(?:;[0-9:]*)?u$")
@@ -1514,6 +1690,7 @@ def cmd_view(args):
         c, r = fit(png, cols, avail_r, ratio, cell_px)
         top, left = 2 + (avail_r - r) // 2, 1 + (cols - c) // 2
         frame(base + [at(top, left, kitty_image(png, c, r))])
+        prefetcher.schedule(items, idx, cache_dir)
 
     def refresh(now):
         sess = st["sess"]
@@ -1556,6 +1733,7 @@ def cmd_view(args):
     out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
     out.flush()
     warm_worker_daemon()
+    prefetcher = Prefetcher()
     # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
     settle_until = time.monotonic() + 0.06
     while time.monotonic() < settle_until:
@@ -1597,6 +1775,7 @@ def cmd_view(args):
     except KeyboardInterrupt:
         pass
     finally:
+        prefetcher.stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
         frame([b"\x1b]0;\x07", KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
 
