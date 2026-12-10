@@ -3,7 +3,9 @@
 
   rex-preview pane       toggle the preview pane on the right (kitty graphics, macOS WebKit)
   rex-preview view       run the preview in the current terminal
-  rex-preview update     download the latest mermaid.js (kept in ~/.local/share/rex-preview)
+  rex-preview update     update rex-preview, rex-preview.lua, and mermaid.js
+  rex-preview uninstall  remove rex-preview, its Rex config, and cached data
+  rex-preview --version  print the installed rex-preview version
   rex-preview            latest answer's mermaid diagrams -> open once in a browser
   rex-preview --all      every mermaid diagram in that session, in a browser
   rex-preview watch      live browser view of the diagrams
@@ -13,14 +15,19 @@ Session choice: the most recently updated Claude/Codex/agy transcript whose cwd 
 the current directory (one-shot/watch modes fall back to the most recent one anywhere).
 Options: --claude / --codex / --agy limit the source, --session PATH picks a file.
 """
-import argparse, glob, hashlib, html, http.server, json, os, re, subprocess, sys, threading, time
+import argparse, glob, hashlib, html, http.server, json, os, re, shutil, subprocess, sys, threading, time
 from typing import NamedTuple
 
+APP_NAME = "rex-preview"
 HOME = os.path.expanduser("~")
-OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rex-preview")
-DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "rex-preview")
+OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), APP_NAME)
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), APP_NAME)
+BIN_DIR = os.path.join(HOME, ".local", "bin")
 MERMAID_JS = os.path.join(DATA_DIR, "mermaid.min.js")
 MERMAID_VERSION = os.path.join(DATA_DIR, "VERSION")
+APP_VERSION_FILE = os.path.join(DATA_DIR, "APP_VERSION")
+GITHUB_BASE = os.environ.get("REX_PREVIEW_GITHUB_BASE", "https://github.com/kyungkoo/rex-preview").rstrip("/")
+RAW_BASE = os.environ.get("REX_PREVIEW_RAW_BASE", "https://raw.githubusercontent.com/kyungkoo/rex-preview").rstrip("/")
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
 _MERMAID_VERSION_CACHE = {"unset": True, "val": None}
 _CACHE_MAX = 256
@@ -45,7 +52,7 @@ def mermaid_version():
     return val
 
 
-def cmd_update(quiet=False):
+def cmd_update_mermaid(quiet=False):
     import urllib.request
     say = (lambda *a: None) if quiet else print
     with urllib.request.urlopen("https://registry.npmjs.org/mermaid/latest", timeout=20) as r:
@@ -76,7 +83,7 @@ def cmd_update(quiet=False):
 def ensure_mermaid():
     if not os.path.exists(MERMAID_JS):
         print("rex-preview: mermaid.js not found, downloading it once...", file=sys.stderr)
-        cmd_update(quiet=True)
+        cmd_update_mermaid(quiet=True)
 
 
 def stage_mermaid(directory):
@@ -1440,9 +1447,12 @@ REX_BUNDLED = os.path.expanduser(
     "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
 
 
+def find_rex_bin():
+    return shutil.which("rex") or (REX_BUNDLED if os.path.exists(REX_BUNDLED) else None)
+
+
 def rex_bin():
-    import shutil
-    return shutil.which("rex") or (REX_BUNDLED if os.path.exists(REX_BUNDLED) else "rex")
+    return find_rex_bin() or "rex"
 
 
 def rex_json(*argv):
@@ -1498,9 +1508,357 @@ def cmd_pane(args):
     sys.exit(subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode)
 
 
+_LEGACY_BLOCK_START = re.compile(r"^-- >>> (?:mmd \(mermaid pane\)|rex-preview) >>>$")
+_LEGACY_BLOCK_END = re.compile(r"^-- <<< (?:mmd \(mermaid pane\)|rex-preview) <<<$")
+_REQUIRE_LINE = f'require("{APP_NAME}")'
+
+
+def _rex_config_paths():
+    conf = os.environ.get("REX_CONFIG")
+    if not conf:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+        conf = os.path.join(xdg_cfg, "rex", "init.lua")
+    lua_dest = os.path.join(os.path.dirname(conf), f"{APP_NAME}.lua")
+    return conf, lua_dest
+
+
+def _strip_legacy_blocks(text):
+    out = []
+    skip = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if _LEGACY_BLOCK_START.match(stripped):
+            skip = True
+            continue
+        if skip:
+            if _LEGACY_BLOCK_END.match(stripped):
+                skip = False
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def _remove_legacy_mmd():
+    mmd_bin = os.path.join(BIN_DIR, "mmd")
+    if os.path.isfile(mmd_bin):
+        try:
+            with open(mmd_bin, "rb") as f:
+                if b"mermaid" in f.read():
+                    os.unlink(mmd_bin)
+        except OSError:
+            pass
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+    shutil.rmtree(os.path.join(xdg_data, "mmd"), ignore_errors=True)
+
+
+def _snapshot_file(path):
+    if not os.path.exists(path):
+        return (False, None, None)
+    st = os.stat(path)
+    with open(path, "rb") as f:
+        return (True, f.read(), st.st_mode & 0o777)
+
+
+def _atomic_write(path, data, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _restore_file(path, snap):
+    existed, data, mode = snap
+    if not existed:
+        try:
+            if os.path.lexists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+    else:
+        _atomic_write(path, data, mode)
+
+
+def _validate_artifact(name, data):
+    if not data or len(data) < 20:
+        sys.exit(f"{APP_NAME}: downloaded {name} is unexpectedly empty or truncated")
+    head = data[:512].lstrip().lower()
+    if head.startswith(b"<!doctype") or head.startswith(b"<html"):
+        sys.exit(f"{APP_NAME}: downloaded {name} looks like an HTML error page")
+    if name == APP_NAME:
+        first_line = data.splitlines()[0] if data.splitlines() else b""
+        if not (first_line.startswith(b"#!") and b"python" in first_line):
+            sys.exit(f"{APP_NAME}: downloaded {name} is missing a Python shebang")
+    elif name == f"{APP_NAME}.lua":
+        if b"rex.action" not in data:
+            sys.exit(f"{APP_NAME}: downloaded {name} does not look like a Rex Lua module")
+
+
+def _fetch_bytes(url, timeout=30):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}-updater"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _resolve_latest_release_tag():
+    import urllib.error, urllib.request
+    url = f"{GITHUB_BASE}/releases/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}-updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            final_url = r.geturl().rstrip("/")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        sys.exit(f"{APP_NAME}: failed to check latest release ({url}: HTTP {e.code})")
+    except urllib.error.URLError as e:
+        sys.exit(f"{APP_NAME}: failed to check latest release ({url}: {e.reason})")
+    m = re.search(r"/releases/tag/([^/?#]+)$", final_url)
+    if m:
+        return m.group(1)
+    if final_url.endswith("/releases"):
+        return None
+    sys.exit(f"{APP_NAME}: unexpected redirect when resolving latest release: {final_url}")
+
+
+def _parse_checksums(text):
+    table = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            fname = parts[-1].lstrip("*")
+            table[fname] = parts[0].lower()
+    return table
+
+
+def _download_release(tag):
+    import urllib.error
+    base = f"{GITHUB_BASE}/releases/download/{tag}"
+    try:
+        checksums_raw = _fetch_bytes(f"{base}/checksums.txt")
+        bin_data = _fetch_bytes(f"{base}/{APP_NAME}")
+        lua_data = _fetch_bytes(f"{base}/{APP_NAME}.lua")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"{APP_NAME}: failed to download release {tag} (HTTP {e.code})")
+    except urllib.error.URLError as e:
+        sys.exit(f"{APP_NAME}: failed to download release {tag} ({e.reason})")
+
+    table = _parse_checksums(checksums_raw.decode("utf-8", errors="replace"))
+    for fname, data in ((APP_NAME, bin_data), (f"{APP_NAME}.lua", lua_data)):
+        expected = table.get(fname)
+        if not expected:
+            sys.exit(f"{APP_NAME}: checksums.txt for {tag} is missing entry for {fname}")
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected:
+            sys.exit(f"{APP_NAME}: checksum mismatch for {fname} (expected {expected}, got {actual})")
+        _validate_artifact(fname, data)
+    return bin_data, lua_data
+
+
+def _download_ref(ref):
+    import urllib.error
+    base = f"{RAW_BASE}/{ref}"
+    try:
+        bin_data = _fetch_bytes(f"{base}/{APP_NAME}")
+        lua_data = _fetch_bytes(f"{base}/{APP_NAME}.lua")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"{APP_NAME}: failed to download from ref '{ref}' (HTTP {e.code})")
+    except urllib.error.URLError as e:
+        sys.exit(f"{APP_NAME}: failed to download from ref '{ref}' ({e.reason})")
+    _validate_artifact(APP_NAME, bin_data)
+    _validate_artifact(f"{APP_NAME}.lua", lua_data)
+    return bin_data, lua_data
+
+
+def _read_local_source(src_dir):
+    bin_path = os.path.join(src_dir, APP_NAME)
+    lua_path = os.path.join(src_dir, f"{APP_NAME}.lua")
+    if not os.path.isfile(bin_path) or not os.path.isfile(lua_path):
+        sys.exit(f"{APP_NAME}: source directory must contain {APP_NAME} and {APP_NAME}.lua: {src_dir}")
+    with open(bin_path, "rb") as f:
+        bin_data = f.read()
+    with open(lua_path, "rb") as f:
+        lua_data = f.read()
+    return bin_data, lua_data
+
+
+def _read_installed_app_version():
+    try:
+        with open(APP_VERSION_FILE) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _reload_rex(rex):
+    if not rex:
+        print("Run 'rex config reload' (or restart Rex) to apply the key binding.")
+        return
+    r = subprocess.run([rex, "config", "reload"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("Rex config reloaded.")
+    else:
+        print("Warning: 'rex config reload' failed (is Rex running?). Run 'rex config reload' when Rex starts.", file=sys.stderr)
+
+
+def _apply_install(bin_data, lua_data, version_label):
+    app_bin = os.path.join(DATA_DIR, APP_NAME)
+    bin_link = os.path.join(BIN_DIR, APP_NAME)
+    rex_conf, rex_lua = _rex_config_paths()
+
+    snaps = {
+        app_bin: _snapshot_file(app_bin),
+        APP_VERSION_FILE: _snapshot_file(APP_VERSION_FILE),
+        rex_lua: _snapshot_file(rex_lua),
+        rex_conf: _snapshot_file(rex_conf),
+    }
+
+    _stop_worker_daemon()
+    try:
+        _atomic_write(app_bin, bin_data, 0o755)
+        _atomic_write(APP_VERSION_FILE, (version_label + "\n").encode("utf-8"), 0o644)
+        _atomic_write(rex_lua, lua_data, 0o644)
+
+        orig_conf = snaps[rex_conf][1].decode("utf-8", errors="replace") if snaps[rex_conf][0] else ""
+        cleaned = _strip_legacy_blocks(orig_conf)
+        lines = cleaned.splitlines()
+        if _REQUIRE_LINE not in lines:
+            if cleaned and not cleaned.endswith("\n"):
+                cleaned += "\n"
+            cleaned += _REQUIRE_LINE + "\n"
+        _atomic_write(rex_conf, cleaned.encode("utf-8"), snaps[rex_conf][2] if snaps[rex_conf][0] else 0o644)
+
+        rex = find_rex_bin()
+        if rex:
+            chk = subprocess.run([rex, "config", "check"], capture_output=True, text=True)
+            if chk.returncode != 0:
+                for p, s in snaps.items():
+                    _restore_file(p, s)
+                err = (chk.stderr or chk.stdout or "").strip()
+                sys.exit(f"{APP_NAME}: 'rex config check' failed; rolled back changes.\n{err}" if err
+                         else f"{APP_NAME}: 'rex config check' failed; rolled back changes.")
+    except BaseException:
+        for p, s in snaps.items():
+            _restore_file(p, s)
+        raise
+
+    os.makedirs(BIN_DIR, exist_ok=True)
+    tmp_link = f"{bin_link}.{os.getpid()}.tmp"
+    if os.path.lexists(tmp_link):
+        os.unlink(tmp_link)
+    os.symlink(app_bin, tmp_link)
+    os.replace(tmp_link, bin_link)
+    _remove_legacy_mmd()
+
+    print(f"Installed {app_bin} ({version_label}, command: {bin_link})")
+    print(f"Wrote {rex_lua} and ensured {_REQUIRE_LINE} in {rex_conf}")
+
+    _reload_rex(find_rex_bin())
+    if os.environ.get("REX_PREVIEW_SKIP_MERMAID") != "1":
+        cmd_update_mermaid()
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    if BIN_DIR not in path_entries:
+        print(f"Note: add {BIN_DIR} to PATH to run '{APP_NAME}' from a shell.")
+
+
+def cmd_version():
+    installed_bin = os.path.join(DATA_DIR, APP_NAME)
+    if os.path.exists(installed_bin) and os.path.realpath(__file__) == os.path.realpath(installed_bin):
+        ver = _read_installed_app_version()
+        print(ver or "unknown")
+    else:
+        print("local")
+
+
+def cmd_install(args):
+    if args.source:
+        bin_data, lua_data = _read_local_source(args.source)
+        version = args.install_version or "local"
+    elif args.ref:
+        bin_data, lua_data = _download_ref(args.ref)
+        version = args.install_version or f"ref:{args.ref}"
+    else:
+        tag = _resolve_latest_release_tag()
+        if tag:
+            bin_data, lua_data = _download_release(tag)
+            version = args.install_version or tag
+        else:
+            print(f"{APP_NAME}: no GitHub release found; falling back to 'main' branch.")
+            bin_data, lua_data = _download_ref("main")
+            version = args.install_version or "main"
+    _apply_install(bin_data, lua_data, version)
+
+
+def cmd_update(args):
+    if args.mermaid_only and (args.ref or args.source):
+        sys.exit(f"{APP_NAME}: --mermaid-only cannot be combined with --ref or --source")
+    if args.mermaid_only:
+        cmd_update_mermaid()
+        return
+
+    if args.source:
+        bin_data, lua_data = _read_local_source(args.source)
+        _apply_install(bin_data, lua_data, args.install_version or "local")
+        return
+
+    if args.ref:
+        bin_data, lua_data = _download_ref(args.ref)
+        _apply_install(bin_data, lua_data, f"ref:{args.ref}")
+        return
+
+    tag = _resolve_latest_release_tag()
+    app_bin = os.path.join(DATA_DIR, APP_NAME)
+    _, rex_lua = _rex_config_paths()
+    current = _read_installed_app_version()
+    if tag:
+        if current == tag and os.path.isfile(app_bin) and os.path.isfile(rex_lua):
+            print(f"{APP_NAME}: {tag} is already the latest")
+            if os.environ.get("REX_PREVIEW_SKIP_MERMAID") != "1":
+                cmd_update_mermaid()
+            return
+        bin_data, lua_data = _download_release(tag)
+        _apply_install(bin_data, lua_data, tag)
+    else:
+        print(f"{APP_NAME}: no GitHub release found; falling back to 'main' branch.")
+        bin_data, lua_data = _download_ref("main")
+        _apply_install(bin_data, lua_data, "main")
+
+
+def cmd_uninstall():
+    _stop_worker_daemon()
+    _remove_legacy_mmd()
+    rex_conf, rex_lua = _rex_config_paths()
+    if os.path.isfile(rex_conf):
+        with open(rex_conf, "r", encoding="utf-8", errors="replace") as f:
+            orig = f.read()
+        cleaned = _strip_legacy_blocks(orig)
+        kept = [ln for ln in cleaned.splitlines(keepends=True) if ln.rstrip("\r\n") != _REQUIRE_LINE]
+        _atomic_write(rex_conf, "".join(kept).encode("utf-8"))
+    if os.path.lexists(rex_lua):
+        os.unlink(rex_lua)
+    _reload_rex(find_rex_bin())
+    bin_link = os.path.join(BIN_DIR, APP_NAME)
+    if os.path.lexists(bin_link):
+        os.unlink(bin_link)
+    shutil.rmtree(DATA_DIR, ignore_errors=True)
+    shutil.rmtree(OUT_DIR, ignore_errors=True)
+    print(f"Removed {APP_NAME}.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", nargs="?", help="'update', 'watch', 'pane', 'view', a markdown FILE, or - for stdin")
+    ap.add_argument("target", nargs="?", help="'install', 'update', 'uninstall', 'watch', 'pane', 'view', a markdown FILE, or - for stdin")
+    ap.add_argument("--version", action="store_true", help="print the installed rex-preview version")
+    ap.add_argument("--mermaid-only", action="store_true", help="with 'update': update mermaid.js only")
+    ap.add_argument("--ref", help="with 'install'/'update': download from a specific Git branch or tag")
+    ap.add_argument("--source", help="with 'install'/'update': install from a local directory")
+    ap.add_argument("--install-version", help=argparse.SUPPRESS)
     ap.add_argument("--all", action="store_true", help="every mermaid block in the session, not just the latest answer")
     ap.add_argument("--claude", action="store_true", help="only Claude Code transcripts")
     ap.add_argument("--codex", action="store_true", help="only Codex transcripts")
@@ -1509,8 +1867,14 @@ def main():
     ap.add_argument("--port", type=int, default=0, help="watch mode port (default: random)")
     args = ap.parse_args()
     args.file = None
-    if args.target == "update":
-        cmd_update()
+    if args.version:
+        cmd_version()
+    elif args.target == "install":
+        cmd_install(args)
+    elif args.target == "update":
+        cmd_update(args)
+    elif args.target == "uninstall":
+        cmd_uninstall()
     elif args.target == "_worker":
         cmd_worker()
     elif args.target == "watch":
