@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" alt="Rex Preview" width="160" />
+  <img src="assets/icon.png" alt="Rex Preview" width="160" />
 </p>
 
 # Rex Preview
@@ -14,6 +14,8 @@ graph LR
   M -->|macOS WebKit| P[PNG]
   P -->|kitty 그래픽| R["Rex 우측 패널"]
 ```
+
+![Rex에서 실행 중인 rex-preview](assets/preview.png)
 
 ## 요구 사항
 
