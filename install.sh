@@ -61,10 +61,10 @@ local AGENT_FLAGS = {
   { "antigravity", "--agy" },
 }
 
-local function detect_agent(sid, bid)
+local function detect_agent(api, sid, bid)
   local cwd = os.getenv("HOME") or "/"
   if not bid then return cwd, nil end
-  local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
+  local ok, proc = pcall(api.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
   local fg = ok and proc and proc.foreground
   if not fg then return cwd, nil end
   if fg.cwd and fg.cwd ~= "" then cwd = fg.cwd end
@@ -81,13 +81,14 @@ rex.action{
   category = "Preview",
   keywords = "preview mermaid diagram image",
   run      = function(ctx)
+    local api = ctx.server and rex.server(ctx.server) or rex
     local sid = ctx.session_id
     local bid = ctx.block_id
     if not sid and not bid then return end
 
     local function find_mine(s)
       if not s then return nil, {} end
-      local ok, res = pcall(rex.session.list_blocks, { session_id = s })
+      local ok, res = pcall(api.session.list_blocks, { session_id = s })
       local blocks = (ok and res and res.blocks) or {}
       for _, b in ipairs(blocks) do
         if b.block_id == bid then return b, blocks end
@@ -97,7 +98,7 @@ rex.action{
 
     local mine, blocks = find_mine(sid)
     if bid and not mine then
-      local ok, r = pcall(rex.call, "target.resolve", { queries = { bid }, kinds = { "block" } })
+      local ok, r = pcall(api.call, "target.resolve", { queries = { bid }, kinds = { "block" } })
       local target = ok and r and r.results and r.results[1] and r.results[1].target
       if target and target.session_id then
         sid = target.session_id
@@ -108,26 +109,26 @@ rex.action{
     if bid and not mine then bid = nil end
 
     if mine and LABELS[mine.label] then
-      rex.call("block.close", { session_id = sid, block_id = bid })
+      api.call("block.close", { session_id = sid, block_id = bid })
       return
     end
     if mine then
       local closed = false
       for _, b in ipairs(blocks) do
         if LABELS[b.label] and b.window_id == mine.window_id then
-          rex.call("block.close", { session_id = sid, block_id = b.block_id })
+          api.call("block.close", { session_id = sid, block_id = b.block_id })
           closed = true
         end
       end
       if closed then return end
     end
 
-    local cwd, flag = detect_agent(sid, bid)
+    local cwd, flag = detect_agent(api, sid, bid)
 
     local argv = { "/usr/bin/env", "python3", "$APP/$NAME", "view" }
     if flag then argv[#argv + 1] = flag end
 
-    rex.session.new_split({
+    api.session.new_split({
       session_id = sid,
       anchor_id  = bid,
       direction  = "horizontal",
