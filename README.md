@@ -27,9 +27,10 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 |---|---|
 | 프로그램과 mermaid.js | `~/.local/share/rex-preview/` |
 | 실행 명령 (링크) | `~/.local/bin/rex-preview` |
-| `⌥⌘M` 단축키 | `~/.config/rex/init.lua`의 표시 주석 사이 블록 |
+| `⌥⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
+| 액션 불러오기 | `~/.config/rex/init.lua`에 `require("rex-preview")` 한 줄 |
 
-여러 번 실행해도 되고, 이전 이름(`mmd`)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
+여러 번 실행해도 되고, 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
 
 ## 사용법
 

@@ -9,21 +9,20 @@ SRC="$(cd "$(dirname "$0")" && pwd)/$NAME"
 APP="${XDG_DATA_HOME:-$HOME/.local/share}/$NAME"   # program and mermaid.js
 BIN="$HOME/.local/bin"                             # command link
 CONF="${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"
-BEGIN="-- >>> $NAME >>>"
-END="-- <<< $NAME <<<"
+LUA="$(dirname "$CONF")/$NAME.lua"                 # the Rex action, loaded by init.lua
+REQUIRE="require(\"$NAME\")"
 
-strip_block() {  # $1 $2: begin and end markers
+edit_conf() {  # $1: awk program run over init.lua in place
   [ -f "$CONF" ] || return 0
-  /usr/bin/awk -v b="$1" -v e="$2" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$CONF" > "$CONF.$NAME.tmp"
-  mv "$CONF.$NAME.tmp" "$CONF"
+  /usr/bin/awk "$1" "$CONF" > "$CONF.$NAME.tmp" && mv "$CONF.$NAME.tmp" "$CONF"
 }
 
-remove_old_mmd() {  # the earlier version was called mmd
+remove_old() {  # earlier versions: mmd, and blocks pasted into init.lua
   if [ -f "$BIN/mmd" ] && grep -q "mermaid" "$BIN/mmd" 2>/dev/null; then
     rm -f "$BIN/mmd"   # only ours, not MultiMarkdown's mmd
   fi
   rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/mmd"
-  strip_block "-- >>> mmd (mermaid pane) >>>" "-- <<< mmd (mermaid pane) <<<"
+  edit_conf '/^-- >>> (mmd \(mermaid pane\)|rex-preview) >>>$/{skip=1} !skip{print} /^-- <<< (mmd \(mermaid pane\)|rex-preview) <<<$/{skip=0}'
 }
 
 reload_rex() {
@@ -35,10 +34,13 @@ reload_rex() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "$BIN/$NAME"
+  remove_old
+  if [ -f "$CONF" ]; then
+    grep -vxF "$REQUIRE" "$CONF" > "$CONF.$NAME.tmp" || true
+    mv "$CONF.$NAME.tmp" "$CONF"
+  fi
+  rm -f "$BIN/$NAME" "$LUA"
   rm -rf "$APP"
-  strip_block "$BEGIN" "$END"
-  remove_old_mmd
   reload_rex
   echo "Removed $NAME."
   exit 0
@@ -46,15 +48,15 @@ fi
 
 command -v python3 >/dev/null || { echo "python3 is required (xcode-select --install)"; exit 1; }
 
-remove_old_mmd
+remove_old
 mkdir -p "$APP" "$BIN" "$(dirname "$CONF")"
 install -m 755 "$SRC" "$APP/$NAME"
 ln -sf "$APP/$NAME" "$BIN/$NAME"
 echo "Installed $APP/$NAME (command: $BIN/$NAME)"
 
-strip_block "$BEGIN" "$END"
-cat >> "$CONF" <<EOF
-$BEGIN
+cat > "$LUA" <<EOF
+-- rex-preview: Option+Cmd+M toggles the preview pane beside the focused pane.
+-- Written by rex-preview's install.sh; loaded from init.lua with $REQUIRE.
 rex.action{
   name     = "rex_preview_pane",
   title    = "Preview: Toggle Pane",
@@ -75,10 +77,12 @@ rex.action{
     if not r.ok then error(r.stderr ~= "" and r.stderr or r.stdout, 0) end
   end,
 }
+
 rex.bind("alt+cmd+m", "rex_preview_pane")
-$END
 EOF
-echo "Added Option+Cmd+M to $CONF"
+touch "$CONF"
+grep -qxF "$REQUIRE" "$CONF" || printf '%s\n' "$REQUIRE" >> "$CONF"
+echo "Wrote $LUA and added $REQUIRE to $CONF"
 
 "$APP/$NAME" update
 reload_rex
