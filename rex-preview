@@ -1000,8 +1000,8 @@ def fit(png, cols, rows, ratio, cell_px):
     if r > rows:
         r = rows
         c = r * w / (h * ratio)
-    if cell_px and c > w / cell_px:
-        c = w / cell_px
+    if cell_px and c > 2 * w / cell_px:
+        c = 2 * w / cell_px
         r = c * ratio * h / w
     return max(1, int(c)), max(1, int(r))
 
@@ -1315,8 +1315,8 @@ def cmd_view(args):
             label = "pasted image"
         else:
             label = os.path.basename(item.value)
-        turn = "you" if item.role == "user" else "answer"
-        head = f"\x1b[1mpreview\x1b[0m  {turn} {item.answer}/{item.answers} · {item.index}/{item.in_answer}  \x1b[2m{label}\x1b[0m"
+        role_tag = " · you" if item.role == "user" else ""
+        head = f"\x1b[1mpreview\x1b[0m  {idx + 1}/{len(items)}{role_tag}  \x1b[2m{label}\x1b[0m"
         hint = "← → move · o open · q close"
         base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
         cache_dir = session_cache_dir(st["sess"])
@@ -1333,9 +1333,9 @@ def cmd_view(args):
             frame(base + body)
             return
         st["png"] = item.value if item.kind == "image" else png
-        avail_r = rows - 3
-        c, r = fit(png, cols - 2, avail_r, ratio, cell_px)
-        top, left = 3 + (avail_r - r) // 2, 1 + (cols - c) // 2
+        avail_r = max(1, rows - 2)
+        c, r = fit(png, cols, avail_r, ratio, cell_px)
+        top, left = 2 + (avail_r - r) // 2, 1 + (cols - c) // 2
         frame(base + [at(top, left, kitty_image(png, c, r))])
 
     def refresh(now):
