@@ -83,13 +83,29 @@ rex.action{
   run      = function(ctx)
     local sid = ctx.session_id
     local bid = ctx.block_id
-    if not sid then return end
+    if not sid and not bid then return end
 
-    local blocks = rex.session.list_blocks({ session_id = sid }).blocks or {}
-    local mine
-    for _, b in ipairs(blocks) do
-      if b.block_id == bid then mine = b; break end
+    local function find_mine(s)
+      if not s then return nil, {} end
+      local ok, res = pcall(rex.session.list_blocks, { session_id = s })
+      local blocks = (ok and res and res.blocks) or {}
+      for _, b in ipairs(blocks) do
+        if b.block_id == bid then return b, blocks end
+      end
+      return nil, blocks
     end
+
+    local mine, blocks = find_mine(sid)
+    if bid and not mine then
+      local ok, r = pcall(rex.call, "target.resolve", { queries = { bid }, kinds = { "block" } })
+      local target = ok and r and r.results and r.results[1] and r.results[1].target
+      if target and target.session_id then
+        sid = target.session_id
+        mine, blocks = find_mine(sid)
+      end
+    end
+    if not sid then return end
+    if bid and not mine then bid = nil end
 
     if mine and LABELS[mine.label] then
       rex.call("block.close", { session_id = sid, block_id = bid })
