@@ -519,29 +519,28 @@ _MERMAID_SVG_FIX_JS = """for (const svg of document.querySelectorAll("#d svg")) 
     }
   }
   const r = document.getElementById("d").getBoundingClientRect();
-  document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);"""
+  const res = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);"""
 
 SHOT_HTML = (
     _HTML_HEAD + '\n<pre class="mermaid">{src}</pre></div>\n<script src="mermaid.min.js"></script>\n'
     '<script type="module">\nmermaid.initialize({{startOnLoad:false, securityLevel:"strict"}});\ntry {{\n'
     '  await mermaid.run();\n  // mermaid shrinks the SVG to its container (useMaxWidth); restore the natural size.\n  '
     + _MERMAID_SVG_FIX_JS.replace("{", "{{").replace("}", "}}")
-    + '\n}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}\n</script></body></html>'
+    + '\n  document.title = res;\n}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}\n</script></body></html>'
 )
 
 WORKER_HTML = (
     _HTML_HEAD + '</div>\n<script src="mermaid.min.js"></script>\n<script>\n'
     'mermaid.initialize({startOnLoad:false, securityLevel:"strict"});\n'
-    'window.__renderMermaid = async function(src) {\n  document.title = "BUSY";\n'
+    'window.__renderMermaid = async function(id, src) {\n  const prefix = "R:" + id + ":";\n'
+    '  document.title = prefix + "BUSY";\n'
     '  const d = document.getElementById("d");\n  d.innerHTML = "";\n'
     '  const pre = document.createElement("pre");\n  pre.className = "mermaid";\n'
     '  pre.textContent = src;\n  d.appendChild(pre);\n  try {\n    await mermaid.run({nodes:[pre]});\n    '
     + _MERMAID_SVG_FIX_JS
-    + '\n  } catch (e) {\n    document.title = "ERR:" + (e.message || e);\n  }\n};\n'
+    + '\n    document.title = prefix + res;\n  } catch (e) {\n    document.title = prefix + "ERR:" + (e.message || e);\n  }\n};\n'
     'document.title = "READY";\n</script></body></html>'
 )
-
-_MERMAID_TEMPLATE_HASH = hashlib.sha1((SHOT_HTML + "\n" + WORKER_HTML).encode()).hexdigest()
 
 _JXA_WINDOW_SETUP = r"""ObjC.import('Cocoa');
 ObjC.import('WebKit');
@@ -557,19 +556,31 @@ function makeWebView() {
   win.orderBack(null);
   const loop = $.NSRunLoop.currentRunLoop;
   const spin = (sec) => loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(sec));
-  return { web, spin };
+  return { win, web, spin };
 }
 
-function capturePng(web, spin, scale, output) {
+function capturePng(win, web, spin, scale, output, prefix) {
+  const sizePrefix = prefix + 'SIZE:';
+  const errPrefix = prefix + 'ERR:';
   const deadline = Date.now() + 15000;
   let title = '';
   while (Date.now() < deadline) {
     spin(0.015);
     title = ObjC.unwrap(web.title) || '';
-    if (title.startsWith('SIZE:') || title.startsWith('ERR:')) break;
+    if (title.startsWith(sizePrefix) || title.startsWith(errPrefix)) break;
   }
-  if (!title.startsWith('SIZE:')) return 'ERR:' + (title.replace(/^ERR:/, '') || 'timeout');
-  const [w, h] = title.slice(5).split('x').map(Number);
+  if (!title.startsWith(sizePrefix)) {
+    return 'ERR:' + (title.startsWith(errPrefix) ? title.slice(errPrefix.length) : 'timeout');
+  }
+  const [w, h] = title.slice(sizePrefix.length).split('x').map(Number);
+
+  const bw = Math.max(1600, w), bh = Math.max(1200, h);
+  const cur = web.frame.size;
+  if (Number(cur.width) !== bw || Number(cur.height) !== bh) {
+    win.setContentSize($.NSMakeSize(bw, bh));
+    web.frame = $.NSMakeRect(0, 0, bw, bh);
+    spin(0.02);
+  }
 
   const snap = $.WKSnapshotConfiguration.alloc.init;
   snap.rect = $.NSMakeRect(0, 0, w, h);
@@ -586,14 +597,16 @@ function capturePng(web, spin, scale, output) {
 }
 """
 
+_MERMAID_TEMPLATE_HASH = hashlib.sha1((SHOT_HTML + "\n" + WORKER_HTML + "\n" + _JXA_WINDOW_SETUP).encode()).hexdigest()
+
 WEBKIT_JS = _JXA_WINDOW_SETUP + r"""
 function run(argv) {
   const [input, output, scaleArg] = argv;
   const scale = Number(scaleArg) || 1;
-  const { web, spin } = makeWebView();
+  const { win, web, spin } = makeWebView();
   const url = $.NSURL.fileURLWithPath(input);
   web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
-  return capturePng(web, spin, scale, output);
+  return capturePng(win, web, spin, scale, output, '');
 }
 """
 
@@ -608,7 +621,7 @@ function run(argv) {
   const scale = Number(scaleArg) || 1;
   const stdin = $.NSFileHandle.fileHandleWithStandardInput;
   const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
-  const { web, spin } = makeWebView();
+  const { win, web, spin } = makeWebView();
 
   const url = $.NSURL.fileURLWithPath(workerHtml);
   web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
@@ -623,7 +636,7 @@ function run(argv) {
   }
   writeLine(stdout, 'READY');
 
-  let buf = '';
+  let buf = '', reqId = 0;
   while (true) {
     const chunk = stdin.availableData;
     if (!chunk || Number(chunk.length) === 0) break;
@@ -636,9 +649,10 @@ function run(argv) {
       if (!line) continue;
       try {
         const req = JSON.parse(line);
-        const js = 'window.__renderMermaid(' + JSON.stringify(req.src || '') + ');';
+        const id = ++reqId;
+        const js = 'window.__renderMermaid(' + id + ',' + JSON.stringify(req.src || '') + ');';
         web.evaluateJavaScriptCompletionHandler(js, (res, err) => {});
-        writeLine(stdout, capturePng(web, spin, scale, req.out));
+        writeLine(stdout, capturePng(win, web, spin, scale, req.out, 'R:' + id + ':'));
       } catch (e) {
         writeLine(stdout, 'ERR:' + (e.message || e));
       }
@@ -1152,8 +1166,14 @@ def cmd_view(args):
     import select, signal, termios, tty
     out = sys.stdout.buffer
     st = {"key": None, "sess": None, "items": [], "idx": 0, "dirty": True, "png": None,
-          "resized": 0.0, "polled": 0.0, "scanned": 0.0}
+          "resized": 0.0, "polled": 0.0, "scanned": 0.0, "title": None}
     signal.signal(signal.SIGWINCH, lambda *_: st.update(resized=time.monotonic()))
+
+    def set_title(title):
+        if title != st["title"]:
+            st["title"] = title
+            out.write(f"\x1b]0;{title}\x07".encode())
+            out.flush()
 
     def at(row, col, text=b""):
         return f"\x1b[{row};{col}H".encode() + text
@@ -1165,9 +1185,11 @@ def cmd_view(args):
     def draw():
         cols, rows, ratio, cell_px = term_geometry()
         items, idx = st["items"], st["idx"]
+        folder = os.path.basename(os.getcwd()) or os.getcwd()
+        sid_short = session_id(st["sess"])[:8] if st["sess"] else ""
+        set_title(f"preview · {folder} ({sid_short})" if sid_short else f"preview · {folder}")
         base = [b"\x1b[2J"]  # in Rex this also drops the previous image
         if not items:
-            folder = os.path.basename(os.getcwd()) or os.getcwd()
             name = session_id(st["sess"]) if st["sess"] else folder
             msg = "No diagrams or images yet..." if st["sess"] else f"Waiting for a session in {folder}..."
             hint = "q close"
@@ -1281,7 +1303,7 @@ def cmd_view(args):
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        frame([KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
+        frame([b"\x1b]0;\x07", KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
 
 
 REX_BUNDLED = os.path.expanduser(
