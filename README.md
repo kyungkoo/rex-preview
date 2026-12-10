@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/icon.png" alt="rex-preview" width="160" />
+</p>
+
 # rex-preview
 
 **English** | [한국어](README.ko.md)
