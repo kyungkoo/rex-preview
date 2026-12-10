@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/icon.png" alt="rex-preview" width="160" />
+  <img src="docs/icon.png" alt="Rex Preview" width="160" />
 </p>
 
-# rex-preview
+# Rex Preview
 
 [English](README.md) | **한국어**
 
