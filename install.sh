@@ -64,10 +64,34 @@ command -v curl >/dev/null 2>&1 || {
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
+validate_downloads() {
+  python3 - "$TMP/$NAME" "$TMP/$NAME.lua" <<'PYEOF'
+import os, sys
+
+for path in sys.argv[1:]:
+    name = os.path.basename(path)
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 20:
+        sys.exit(f"rex-preview: downloaded {name} is unexpectedly empty or truncated")
+    head = data[:512].lstrip().lower()
+    if head.startswith(b"<!doctype") or head.startswith(b"<html"):
+        sys.exit(f"rex-preview: downloaded {name} looks like an HTML error page")
+    if name == "rex-preview":
+        first = data.splitlines()[0] if data.splitlines() else b""
+        if not (first.startswith(b"#!") and b"python" in first):
+            sys.exit(f"rex-preview: downloaded {name} is missing a Python shebang")
+    elif name == "rex-preview.lua":
+        if b"rex.action" not in data:
+            sys.exit(f"rex-preview: downloaded {name} does not look like a Rex Lua module")
+PYEOF
+}
+
 download_ref() {
   ref="$1"
   curl -fsSL "$RAW_BASE/$ref/$NAME" -o "$TMP/$NAME"
   curl -fsSL "$RAW_BASE/$ref/$NAME.lua" -o "$TMP/$NAME.lua"
+  validate_downloads
 }
 
 verify_checksums() {

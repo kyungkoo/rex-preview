@@ -191,6 +191,11 @@ exit 0
             self.assertEqual(rv.stdout.strip(), "v0.2.0")
             with open(app_bin, "rb") as f:
                 self.assertIn(b"# release v0.2.0", f.read())
+
+            # Second update when already at v0.2.0 is a fast no-op
+            ru2 = self.run_cli("update", script=app_bin, env=upd_env)
+            self.assertEqual(ru2.returncode, 0, ru2.stderr)
+            self.assertIn("already the latest", ru2.stdout)
         finally:
             srv.close()
 
@@ -287,6 +292,7 @@ exit 0
         self.assertFalse(os.path.exists(os.path.join(self.xdg_config, "rex", "init.lua")))
         self.assertFalse(os.path.exists(os.path.join(self.xdg_config, "rex", "rex-preview.lua")))
         self.assertFalse(os.path.exists(os.path.join(self.xdg_data, "rex-preview", "rex-preview")))
+        self.assertFalse(os.path.exists(os.path.join(self.xdg_data, "rex-preview", "APP_VERSION")))
         self.assertFalse(os.path.lexists(os.path.join(self.home, ".local", "bin", "rex-preview")))
 
         # Valid install with check=0, reload=1 (Rex not running) must succeed without rollback
@@ -295,11 +301,17 @@ exit 0
         r2 = self.run_cli("install", "--source", REPO, "--install-version", "v0.1.0", env=env_ok)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         app_bin = os.path.join(self.xdg_data, "rex-preview", "rex-preview")
+        lua_dest = os.path.join(self.xdg_config, "rex", "rex-preview.lua")
+        init_lua = os.path.join(self.xdg_config, "rex", "init.lua")
         self.assertTrue(os.path.isfile(app_bin))
 
         # Update with failing rex config check restores all 4 files to v0.1.0
         with open(app_bin, "rb") as f:
             orig_bin = f.read()
+        with open(lua_dest, "rb") as f:
+            orig_lua = f.read()
+        with open(init_lua, "rb") as f:
+            orig_init = f.read()
         src_v2 = os.path.join(self.tmp, "src_v2")
         os.makedirs(src_v2)
         with open(os.path.join(src_v2, "rex-preview"), "wb") as f:
@@ -311,6 +323,10 @@ exit 0
         self.assertNotEqual(r3.returncode, 0)
         with open(app_bin, "rb") as f:
             self.assertEqual(f.read(), orig_bin)
+        with open(lua_dest, "rb") as f:
+            self.assertEqual(f.read(), orig_lua)
+        with open(init_lua, "rb") as f:
+            self.assertEqual(f.read(), orig_init)
         rv = self.run_cli("--version", script=app_bin, env=env_bad)
         self.assertEqual(rv.stdout.strip(), "v0.1.0")
 

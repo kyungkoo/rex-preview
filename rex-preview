@@ -20,8 +20,8 @@ from typing import NamedTuple
 
 APP_NAME = "rex-preview"
 HOME = os.path.expanduser("~")
-OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), APP_NAME)
-DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), APP_NAME)
+OUT_DIR = os.path.join(os.environ.get("TMPDIR") or "/tmp", APP_NAME)
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), APP_NAME)
 BIN_DIR = os.path.join(HOME, ".local", "bin")
 MERMAID_JS = os.path.join(DATA_DIR, "mermaid.min.js")
 MERMAID_VERSION = os.path.join(DATA_DIR, "VERSION")
