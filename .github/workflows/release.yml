@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run tests
+        run: |
+          sh tests/test_install.sh
+          python3 -m unittest tests/test_lifecycle.py tests/test_agy_db.py
+
+      - name: Generate SHA-256 checksums
+        run: |
+          sha256sum rex-preview rex-preview.lua > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            rex-preview \
+            rex-preview.lua \
+            checksums.txt \
+            --verify-tag \
+            --generate-notes
