@@ -2,11 +2,11 @@
 
 **English** | [한국어](README.ko.md)
 
-An unofficial tool that shows the mermaid diagrams and image files in Claude Code or Codex answers as pictures, in a pane beside them in [Rex](https://www.superlogical.com/rex).
+An unofficial tool that shows the mermaid diagrams and image files in Claude Code, Codex, or agy answers as pictures, in a pane beside them in [Rex](https://www.superlogical.com/rex).
 
 ```mermaid
 graph LR
-  A["Claude / Codex transcript"] -->|polled every second| M["rex-preview view"]
+  A["Claude / Codex / agy transcript"] -->|polled every second| M["rex-preview view"]
   M -->|macOS WebKit| P[PNG]
   P -->|kitty graphics| R["Rex pane on the right"]
 ```
@@ -36,7 +36,7 @@ Running it again is safe, and it cleans up installs of earlier versions (`mmd`, 
 
 ## Usage
 
-In a Rex pane running Claude Code or Codex, press `⇧⌘M` to open the preview pane on the right; press it again to close it. The preview follows the agent and working folder of that pane to pick the conversation. It shows one picture at a time, fitted to the pane and centred, and jumps to the first picture of each new answer that has one.
+In a Rex pane running Claude Code, Codex, or agy, press `⇧⌘M` to open the preview pane on the right; press it again to close it. The preview follows the agent and working folder of that pane to pick the conversation. It shows one picture at a time, fitted to the pane and centred, and jumps to the first picture of each new answer that has one.
 
 | What it shows | When |
 |---|---|
@@ -58,7 +58,7 @@ Large images are scaled down to 2400 px, and `o` opens the original file.
 | `rex-preview watch` | live browser view |
 | `rex-preview notes.md` | render the mermaid blocks of a markdown file |
 
-Rendered diagrams are cached in `$TMPDIR/rex-preview/png/` and converted images in `$TMPDIR/rex-preview/img/`, named by a hash of their content; macOS removes them with its other old temporary files.
+Rendered diagrams (`mmd-<hash>.png`) and converted images (`img-<hash>.png`) are cached per session in `$TMPDIR/rex-preview/<session-id>/`; macOS removes them with its other old temporary files.
 
 ## Platforms
 

@@ -57,24 +57,76 @@ echo "Installed $APP/$NAME (command: $BIN/$NAME)"
 cat > "$LUA" <<EOF
 -- rex-preview: Shift+Cmd+M toggles the preview pane beside the focused pane.
 -- Written by rex-preview's install.sh; loaded from init.lua with $REQUIRE.
+local LABELS = { preview = true, mermaid = true }
+
 rex.action{
   name     = "rex_preview_pane",
   title    = "Preview: Toggle Pane",
   category = "Preview",
   keywords = "preview mermaid diagram image",
   run      = function(ctx)
-    local home = os.getenv("HOME") or ""
-    local r, err = rex.exec({ "/usr/bin/env", "python3", "$APP/$NAME", "pane" }, {
-      env = {
-        REX_BLOCK = ctx.block_id or "",
-        HOME      = home,
-        TMPDIR    = os.getenv("TMPDIR") or "/tmp",
-        PATH      = home .. "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    local sid = ctx.session_id
+    local bid = ctx.block_id
+    if not sid then return end
+
+    local blocks = rex.session.list_blocks({ session_id = sid }).blocks or {}
+    local mine
+    for _, b in ipairs(blocks) do
+      if b.block_id == bid then mine = b; break end
+    end
+
+    if mine and LABELS[mine.label] then
+      rex.call("block.close", { session_id = sid, block_id = bid })
+      return
+    end
+    if mine then
+      local closed = false
+      for _, b in ipairs(blocks) do
+        if LABELS[b.label] and b.window_id == mine.window_id then
+          rex.call("block.close", { session_id = sid, block_id = b.block_id })
+          closed = true
+        end
+      end
+      if closed then return end
+    end
+
+    local cwd = os.getenv("HOME") or "/"
+    local flag
+    if bid then
+      local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
+      if ok and proc and proc.foreground then
+        local fg = proc.foreground
+        if fg.cwd and fg.cwd ~= "" then cwd = fg.cwd end
+        local name = ((fg.argv0 or "") .. " " .. (fg.invoked_path or "")):lower()
+        if name:find("claude", 1, true) then flag = "--claude"
+        elseif name:find("codex", 1, true) then flag = "--codex"
+        elseif name:find("agy", 1, true) or name:find("antigravity", 1, true) then flag = "--agy"
+        end
+      end
+    end
+
+    local argv = { "/usr/bin/env", "python3", "$APP/$NAME", "view" }
+    if flag then argv[#argv + 1] = flag end
+
+    rex.session.new_split({
+      session_id = sid,
+      anchor_id  = bid,
+      direction  = "horizontal",
+      side       = "after",
+      ratio      = 0.6,
+      focus      = false,
+      layout     = {
+        block = {
+          flavor  = "com.superlogical.terminal.shell",
+          label   = "preview",
+          options = {
+            command = argv,
+            shell   = "none",
+            cwd     = cwd,
+          },
+        },
       },
-      timeout = 25,
     })
-    if r == nil then error(err, 0) end
-    if not r.ok then error(r.stderr ~= "" and r.stderr or r.stdout, 0) end
   end,
 }
 
