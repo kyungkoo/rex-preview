@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Render mermaid blocks from Claude Code / Codex transcripts in a browser.
+"""rex-preview: show what Claude Code / Codex answers contain, rendered, beside them in Rex.
 
-  mmd                 latest session's latest mermaid answer -> open once
-  mmd --all           every mermaid block in that session
-  mmd watch           live viewer: browser tab refreshes when a new diagram appears
-  mmd pane            live viewer in a Rex pane on the right (kitty graphics, macOS WebKit)
-  mmd FILE.md         render mermaid blocks in a markdown file (or - for stdin)
-  mmd update          download the latest mermaid.js (kept in ~/.local/share/mmd)
+  rex-preview pane       toggle the preview pane on the right (kitty graphics, macOS WebKit)
+  rex-preview view       run the preview in the current terminal
+  rex-preview update     download the latest mermaid.js (kept in ~/.local/share/rex-preview)
+  rex-preview            latest answer's mermaid diagrams -> open once in a browser
+  rex-preview --all      every mermaid diagram in that session, in a browser
+  rex-preview watch      live browser view of the diagrams
+  rex-preview FILE.md    render mermaid blocks in a markdown file (or - for stdin)
 
 Session choice: the most recently updated Claude/Codex transcript whose cwd is
 the current directory; falls back to the most recent one anywhere.
@@ -15,8 +16,8 @@ Options: --claude / --codex limit the source, --session PATH picks a file.
 import argparse, glob, html, http.server, json, os, re, subprocess, sys, threading, time
 
 HOME = os.path.expanduser("~")
-OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "mmd")
-DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "mmd")
+OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rex-preview")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "rex-preview")
 MERMAID_JS = os.path.join(DATA_DIR, "mermaid.min.js")
 MERMAID_VERSION = os.path.join(DATA_DIR, "VERSION")
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
@@ -38,14 +39,14 @@ def cmd_update(quiet=False):
         latest = json.load(r)["version"]
     current = mermaid_version()
     if current == latest and os.path.exists(MERMAID_JS):
-        say(f"mmd: mermaid {current} is the latest")
+        say(f"rex-preview: mermaid {current} is the latest")
         return
-    say(f"mmd: downloading mermaid {latest}" + (f" (was {current})" if current else ""))
+    say(f"rex-preview: downloading mermaid {latest}" + (f" (was {current})" if current else ""))
     url = f"https://cdn.jsdelivr.net/npm/mermaid@{latest}/dist/mermaid.min.js"
     with urllib.request.urlopen(url, timeout=120) as r:
         data = r.read()
     if len(data) < 100_000 or b"mermaid" not in data[:2000]:
-        sys.exit(f"mmd: unexpected download from {url}")
+        sys.exit(f"rex-preview: unexpected download from {url}")
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp = MERMAID_JS + ".tmp"
     with open(tmp, "wb") as f:
@@ -53,13 +54,13 @@ def cmd_update(quiet=False):
     os.replace(tmp, MERMAID_JS)
     with open(MERMAID_VERSION, "w") as f:
         f.write(latest + "\n")
-    say(f"mmd: mermaid {latest} -> {MERMAID_JS}")
+    say(f"rex-preview: mermaid {latest} -> {MERMAID_JS}")
 
 
 def stage_mermaid(directory):
     """Copy mermaid.min.js next to the pages in directory (file:// pages can only read their own folder)."""
     if not os.path.exists(MERMAID_JS):
-        print("mmd: mermaid.js not found, downloading it once...", file=sys.stderr)
+        print("rex-preview: mermaid.js not found, downloading it once...", file=sys.stderr)
         cmd_update(quiet=True)
     os.makedirs(directory, exist_ok=True)
     dest = os.path.join(directory, "mermaid.min.js")
@@ -109,7 +110,7 @@ def pick_session(args):
         recent = sorted(codex_files(), key=os.path.getmtime, reverse=True)[:30]
         cands += [(p, codex_cwd(p) == cwd) for p in recent]
     if not cands:
-        sys.exit("mmd: no Claude/Codex transcripts found")
+        sys.exit("rex-preview: no Claude/Codex transcripts found")
     local = [p for p, ok in cands if ok]
     pool = local or [p for p, _ in cands]
     return max(pool, key=os.path.getmtime)
@@ -210,12 +211,12 @@ def cmd_once(args):
         sess = pick_session(args)
         blocks, title = blocks_from_session(sess, args.all), os.path.basename(sess)
     if not blocks:
-        sys.exit("mmd: no mermaid blocks found")
+        sys.exit("rex-preview: no mermaid blocks found")
     stage_mermaid(OUT_DIR)
     out = os.path.join(OUT_DIR, "index.html")
     with open(out, "w") as f:
         f.write(render(blocks, title))
-    print(f"mmd: {len(blocks)} diagram(s) from {title} -> {out}")
+    print(f"rex-preview: {len(blocks)} diagram(s) from {title} -> {out}")
     open_target(out)
 
 
@@ -259,7 +260,7 @@ def cmd_watch(args):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), H)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"mmd watch: {url}  (Ctrl-C to stop)", flush=True)
+    print(f"rex-preview watch: {url}  (Ctrl-C to stop)", flush=True)
     refresh()
     open_target(url)
     try:
@@ -268,14 +269,14 @@ def cmd_watch(args):
             try:
                 refresh()
             except Exception as e:
-                print(f"mmd: {e}", file=sys.stderr)
+                print(f"rex-preview: {e}", file=sys.stderr)
     except KeyboardInterrupt:
         srv.shutdown()
 
 
 # ---------------------------------------------------------------- terminal pane
 SHOT_SCALE = 2  # PNG is rendered at 2x the page size (x the display backing scale)
-CHROME = os.environ.get("MMD_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+CHROME = os.environ.get("REX_PREVIEW_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SHOT_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
 <body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">
 <pre class="mermaid">{src}</pre></div>
@@ -391,7 +392,7 @@ def png_path(src):
 
 def render_png(src):
     """Render one mermaid source to PNG, cached by content.
-    Uses macOS WebKit; falls back to headless Chrome (or forces it with MMD_RENDERER=chrome)."""
+    Uses macOS WebKit; falls back to headless Chrome (or forces it with REX_PREVIEW_RENDERER=chrome)."""
     d = os.path.join(OUT_DIR, "png")
     stage_mermaid(d)
     png = png_path(src)
@@ -400,7 +401,7 @@ def render_png(src):
         return png, None
     with open(page, "w") as f:
         f.write(SHOT_HTML.format(src=html.escape(src)))
-    order = [render_chrome] if os.environ.get("MMD_RENDERER") == "chrome" else [render_webkit, render_chrome]
+    order = [render_chrome] if os.environ.get("REX_PREVIEW_RENDERER") == "chrome" else [render_webkit, render_chrome]
     err = None
     for fn in order:
         err = fn(page, png)
@@ -491,12 +492,12 @@ def cmd_view(args):
         base = [b"\x1b[2J"]  # in Rex this also drops the previous image
         if not items:
             name = os.path.basename(st["sess"] or "")
-            frame(base + [at(1, 1, f"\x1b[1mmermaid\x1b[0m \x1b[2m{name}\x1b[0m".encode()),
+            frame(base + [at(1, 1, f"\x1b[1mpreview\x1b[0m \x1b[2m{name}\x1b[0m".encode()),
                           at(rows // 2, max(1, (cols - 26) // 2), b"\x1b[2mNo mermaid blocks yet...\x1b[0m")])
             return
         a, na, i, ni, src = items[idx]
         hint = "← → move · o open · q close"
-        base += [at(1, 1, f"\x1b[1mmermaid\x1b[0m  answer {a}/{na} · diagram {i}/{ni}".encode()),
+        base += [at(1, 1, f"\x1b[1mpreview\x1b[0m  answer {a}/{na} · diagram {i}/{ni}".encode()),
                  at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
         png = png_path(src)
         if not os.path.exists(png):
@@ -541,7 +542,7 @@ def cmd_view(args):
                 try:
                     refresh()
                 except Exception as e:
-                    print(f"mmd: {e}", file=sys.stderr)
+                    print(f"rex-preview: {e}", file=sys.stderr)
             if st["resized"] and now - st["resized"] >= 0.15:  # redraw once the resize settles
                 st["resized"], st["dirty"] = 0.0, True
             if st["dirty"]:
@@ -584,6 +585,9 @@ def rex_json(*argv):
         return {}
 
 
+PANE_LABELS = ("preview", "mermaid")  # "mermaid": panes opened by the old mmd
+
+
 def cmd_pane(args):
     """Toggle the viewer in a Rex pane to the right of the current one (REX_BLOCK)."""
     block = os.environ.get("REX_BLOCK")
@@ -592,9 +596,9 @@ def cmd_pane(args):
         # Pressing the key again closes the viewer of this window.
         blocks = rex_json("block", "ls", "-s", block, "--json").get("blocks", [])
         mine = next((b for b in blocks if b["block_id"] == block), None)
-        if mine and mine.get("label") == "mermaid":
+        if mine and mine.get("label") in PANE_LABELS:
             sys.exit(subprocess.run([rex_bin(), "block", "close", block]).returncode)
-        open_ = [b["block_id"] for b in blocks if b.get("label") == "mermaid"
+        open_ = [b["block_id"] for b in blocks if b.get("label") in PANE_LABELS
                  and mine and b.get("window_id") == mine.get("window_id")]
         if open_:
             sys.exit(subprocess.run([rex_bin(), "block", "close", *open_]).returncode)
@@ -608,7 +612,7 @@ def cmd_pane(args):
         + (["--claude"] if args.claude else []) + (["--codex"] if args.codex else []) \
         + (["--session", args.session] if args.session else [])
     cmd = [rex_bin(), "run", "--split=right", "--ratio", "40", "--focus=false", "--cwd", cwd] \
-        + (["-b", block] if block else []) + ["--label", "mermaid", "--"] + view
+        + (["-b", block] if block else []) + ["--label", PANE_LABELS[0], "--"] + view
     sys.exit(subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode)
 
 
