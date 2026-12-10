@@ -21,6 +21,12 @@ No browser or Node is needed. Rendering uses the WebKit that ships with macOS, a
 ## Install
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/kyungkoo/rex-preview/main/install.sh | sh
+```
+
+Installs the latest GitHub Release (verified with SHA-256 checksums, falling back to `main` if no release is published yet). To install from a local clone instead:
+
+```sh
 git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 ./install.sh
 ```
@@ -32,7 +38,22 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 | `⇧⌘M` key binding (Rex action) | `~/.config/rex/rex-preview.lua` |
 | Loading the action | one `require("rex-preview")` line in `~/.config/rex/init.lua` |
 
-Running it again is safe, and it cleans up installs of earlier versions (`mmd`, or a block pasted into `init.lua`). To remove everything, run `./install.sh --uninstall`.
+Running it again is safe, verifies Rex config with `rex config check` (rolling back on failure), and cleans up installs of earlier versions (`mmd`, or a block pasted into `init.lua`).
+
+### Update & Uninstall
+
+```sh
+rex-preview update                 # update rex-preview, rex-preview.lua, and mermaid.js
+rex-preview update --mermaid-only  # update mermaid.js only
+rex-preview --version              # show installed version
+rex-preview uninstall              # remove rex-preview, Rex config, and cache
+```
+
+If `rex-preview` is not on `PATH`, you can also uninstall via one-liner:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kyungkoo/rex-preview/main/install.sh | sh -s -- --uninstall
+```
 
 ## Usage
 
@@ -53,7 +74,9 @@ Large images are scaled down to 2400 px, and `o` opens the original file.
 
 | Command | Action |
 |---|---|
-| `rex-preview update` | update mermaid.js to the latest release |
+| `rex-preview update` | update rex-preview, rex-preview.lua, and mermaid.js (use `--mermaid-only` for mermaid.js only, `--ref <ref>` for testing) |
+| `rex-preview --version` | print the installed version |
+| `rex-preview uninstall` | remove rex-preview, its Rex config, and cached renders |
 | `rex-preview` | open the latest answer's diagrams in a browser |
 | `rex-preview watch` | live browser view |
 | `rex-preview notes.md` | render the mermaid blocks of a markdown file |

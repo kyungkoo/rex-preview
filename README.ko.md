@@ -21,6 +21,12 @@ graph LR
 ## 설치
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/kyungkoo/rex-preview/main/install.sh | sh
+```
+
+최신 GitHub Release를 SHA-256 체크섬 검증 후 설치합니다(발행된 릴리스가 아직 없으면 `main` 브랜치로 폴백). 로컬 클론에서 직접 설치할 수도 있습니다.
+
+```sh
 git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 ./install.sh
 ```
@@ -32,7 +38,22 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 | `⇧⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
 | 액션 불러오기 | `~/.config/rex/init.lua`에 `require("rex-preview")` 한 줄 |
 
-여러 번 실행해도 되고, 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
+여러 번 실행해도 안전하며, `rex config check`로 설정을 검증하고(실패 시 자동 롤백) 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다.
+
+### 업데이트 및 삭제
+
+```sh
+rex-preview update                 # 본체, rex-preview.lua, mermaid.js 모두 최신화
+rex-preview update --mermaid-only  # mermaid.js만 최신화
+rex-preview --version              # 설치된 버전 확인
+rex-preview uninstall              # 프로그램, Rex 설정, 캐시 모두 제거
+```
+
+`rex-preview`가 `PATH`에 없거나 손상된 경우 원라이너로도 삭제할 수 있습니다.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kyungkoo/rex-preview/main/install.sh | sh -s -- --uninstall
+```
 
 ## 사용법
 
@@ -53,7 +74,9 @@ Claude Code, Codex, agy가 실행 중인 Rex 패널에서 `⇧⌘M`을 누르면
 
 | 명령 | 동작 |
 |---|---|
-| `rex-preview update` | mermaid.js를 최신 버전으로 업데이트 |
+| `rex-preview update` | 본체·`rex-preview.lua`·mermaid.js 최신화 (`--mermaid-only`, 테스트용 `--ref <ref>` 지원) |
+| `rex-preview --version` | 설치된 버전 확인 |
+| `rex-preview uninstall` | 프로그램, Rex 설정, 렌더링 캐시 제거 |
 | `rex-preview` | 최근 답변의 다이어그램을 브라우저로 열기 |
 | `rex-preview watch` | 브라우저 실시간 보기 |
 | `rex-preview notes.md` | 마크다운 파일의 mermaid 렌더링 |
