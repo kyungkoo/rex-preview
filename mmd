@@ -442,21 +442,20 @@ def fit(png, cols, rows, ratio, cell_px):
     return max(1, int(c)), max(1, int(r))
 
 
-def kitty_transmit(path, image_id):
-    """Send a PNG to the terminal once, kept under image_id (no placement)."""
+def kitty_image(path, cols, rows):
+    """Send and place a PNG at the cursor in one go.
+
+    Rex drops every image's data on a screen clear (and when its placements are
+    deleted), so an image cannot be sent once and placed again later: each frame
+    sends it again, inside one synchronized update."""
     import base64
     data = base64.b64encode(open(path, "rb").read())
     out = []
     for i in range(0, len(data), 4096):
         more = 1 if i + 4096 < len(data) else 0
-        ctrl = f"a=t,f=100,q=2,i={image_id},m={more}" if i == 0 else f"m={more}"
+        ctrl = f"a=T,f=100,q=2,i=1,p=1,C=1,c={cols},r={rows},m={more}" if i == 0 else f"m={more}"
         out.append(b"\x1b_G" + ctrl.encode() + b";" + data[i:i + 4096] + b"\x1b\\")
     return b"".join(out)
-
-
-def kitty_place(image_id, cols, rows):
-    """Show a sent image at the cursor; placement 1 replaces any earlier one of that image."""
-    return f"\x1b_Ga=p,q=2,i={image_id},p=1,C=1,c={cols},r={rows}\x1b\\".encode()
 
 
 def session_items(path):
@@ -475,8 +474,7 @@ def cmd_view(args):
     import select, signal, termios, tty
     out = sys.stdout.buffer
     st = {"key": None, "sess": None, "items": [], "idx": 0, "dirty": True, "png": None,
-          "resized": 0.0, "polled": 0.0, "next_id": 0}
-    sent = {}  # png path -> kitty image id, oldest first
+          "resized": 0.0, "polled": 0.0}
     signal.signal(signal.SIGWINCH, lambda *_: st.update(resized=time.monotonic()))
 
     def at(row, col, text=b""):
@@ -487,22 +485,10 @@ def cmd_view(args):
         out.write(b"\x1b[?2026h" + b"".join(parts) + b"\x1b[?2026l")
         out.flush()
 
-    def image_id(png):
-        if png in sent:
-            return sent[png], b""
-        evict = b""
-        if len(sent) >= 8:  # keep the terminal's image memory bounded
-            old, old_id = next(iter(sent.items()))
-            del sent[old]
-            evict = f"\x1b_Ga=d,d=I,q=2,i={old_id}\x1b\\".encode()
-        st["next_id"] += 1
-        new_id = sent[png] = st["next_id"]
-        return new_id, evict + kitty_transmit(png, new_id)
-
     def draw():
         cols, rows, ratio, cell_px = term_geometry()
         items, idx = st["items"], st["idx"]
-        base = [b"\x1b_Ga=d,d=a,q=2\x1b\\", b"\x1b[2J"]  # drop placements (image data stays)
+        base = [b"\x1b[2J"]  # in Rex this also drops the previous image
         if not items:
             name = os.path.basename(st["sess"] or "")
             frame(base + [at(1, 1, f"\x1b[1mmermaid\x1b[0m \x1b[2m{name}\x1b[0m".encode()),
@@ -525,10 +511,7 @@ def cmd_view(args):
         avail_r = rows - 3
         c, r = fit(png, cols - 2, avail_r, ratio, cell_px)
         top, left = 3 + (avail_r - r) // 2, 1 + (cols - c) // 2
-        iid, upload = image_id(png)
-        if upload:  # big transfer: outside the synchronized frame
-            out.write(upload); out.flush()
-        frame(base + [at(top, left, kitty_place(iid, c, r))])
+        frame(base + [at(top, left, kitty_image(png, c, r))])
 
     def refresh():
         sess = pick_session(args)
@@ -580,7 +563,7 @@ def cmd_view(args):
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        out.write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[2J\x1b[H")
+        out.write(b"\x1b[?25h\x1b[2J\x1b[H")
         out.flush()
 
 
