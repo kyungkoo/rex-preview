@@ -2,11 +2,11 @@
 
 [English](README.md) | **한국어**
 
-Claude Code나 Codex 답변에 나온 mermaid 다이어그램과 이미지 파일을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
+Claude Code, Codex, agy 답변에 나온 mermaid 다이어그램과 이미지 파일을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
 
 ```mermaid
 graph LR
-  A["Claude / Codex 대화 기록"] -->|1초마다 감시| M["rex-preview view"]
+  A["Claude / Codex / agy 대화 기록"] -->|1초마다 감시| M["rex-preview view"]
   M -->|macOS WebKit| P[PNG]
   P -->|kitty 그래픽| R["Rex 우측 패널"]
 ```
@@ -36,7 +36,7 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 
 ## 사용법
 
-Claude Code나 Codex가 실행 중인 Rex 패널에서 `⇧⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
+Claude Code, Codex, agy가 실행 중인 Rex 패널에서 `⇧⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
 
 | 보여 주는 것 | 조건 |
 |---|---|
@@ -58,7 +58,7 @@ Claude Code나 Codex가 실행 중인 Rex 패널에서 `⇧⌘M`을 누르면 �
 | `rex-preview watch` | 브라우저 실시간 보기 |
 | `rex-preview notes.md` | 마크다운 파일의 mermaid 렌더링 |
 
-렌더링한 다이어그램은 `$TMPDIR/rex-preview/png/`, 변환한 이미지는 `$TMPDIR/rex-preview/img/`에 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
+렌더링한 다이어그램(`mmd-<해시>.png`)과 변환한 이미지(`img-<해시>.png`)는 세션별 폴더 `$TMPDIR/rex-preview/<session-id>/`에 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
 
 ## 플랫폼
 

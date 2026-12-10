@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rex-preview: show what Claude Code / Codex answers contain, rendered, beside them in Rex.
+"""rex-preview: show what Claude Code / Codex / agy answers contain, rendered, beside them in Rex.
 
   rex-preview pane       toggle the preview pane on the right (kitty graphics, macOS WebKit)
   rex-preview view       run the preview in the current terminal
@@ -9,11 +9,12 @@
   rex-preview watch      live browser view of the diagrams
   rex-preview FILE.md    render mermaid blocks in a markdown file (or - for stdin)
 
-Session choice: the most recently updated Claude/Codex transcript whose cwd is
-the current directory; falls back to the most recent one anywhere.
-Options: --claude / --codex limit the source, --session PATH picks a file.
+Session choice: the most recently updated Claude/Codex/agy transcript whose cwd is
+the current directory (one-shot/watch modes fall back to the most recent one anywhere).
+Options: --claude / --codex / --agy limit the source, --session PATH picks a file.
 """
-import argparse, glob, html, http.server, json, os, re, subprocess, sys, threading, time
+import argparse, glob, hashlib, html, http.server, json, os, re, subprocess, sys, threading, time
+from typing import NamedTuple
 
 HOME = os.path.expanduser("~")
 OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rex-preview")
@@ -21,18 +22,30 @@ DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".loc
 MERMAID_JS = os.path.join(DATA_DIR, "mermaid.min.js")
 MERMAID_VERSION = os.path.join(DATA_DIR, "VERSION")
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
+_MERMAID_VERSION_CACHE = {"unset": True, "val": None}
+_CACHE_MAX = 256
 
 
-# ---------------------------------------------------------------- mermaid.js
+def _cache_set(cache, key, value):
+    if key not in cache and len(cache) >= _CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
 def mermaid_version():
+    if not _MERMAID_VERSION_CACHE["unset"]:
+        return _MERMAID_VERSION_CACHE["val"]
     try:
-        return open(MERMAID_VERSION).read().strip()
+        with open(MERMAID_VERSION) as f:
+            val = f.read().strip()
     except OSError:
-        return None
+        val = None
+    _MERMAID_VERSION_CACHE["unset"] = False
+    _MERMAID_VERSION_CACHE["val"] = val
+    return val
 
 
 def cmd_update(quiet=False):
-    """Fetch the latest mermaid release from npm and keep it locally."""
     import urllib.request
     say = (lambda *a: None) if quiet else print
     with urllib.request.urlopen("https://registry.npmjs.org/mermaid/latest", timeout=20) as r:
@@ -54,14 +67,21 @@ def cmd_update(quiet=False):
     os.replace(tmp, MERMAID_JS)
     with open(MERMAID_VERSION, "w") as f:
         f.write(latest + "\n")
+    _MERMAID_VERSION_CACHE["unset"] = False
+    _MERMAID_VERSION_CACHE["val"] = latest
+    _stop_worker_daemon()
     say(f"rex-preview: mermaid {latest} -> {MERMAID_JS}")
+
+
+def ensure_mermaid():
+    if not os.path.exists(MERMAID_JS):
+        print("rex-preview: mermaid.js not found, downloading it once...", file=sys.stderr)
+        cmd_update(quiet=True)
 
 
 def stage_mermaid(directory):
     """Copy mermaid.min.js next to the pages in directory (file:// pages can only read their own folder)."""
-    if not os.path.exists(MERMAID_JS):
-        print("rex-preview: mermaid.js not found, downloading it once...", file=sys.stderr)
-        cmd_update(quiet=True)
+    ensure_mermaid()
     os.makedirs(directory, exist_ok=True)
     dest = os.path.join(directory, "mermaid.min.js")
     src_stat = os.stat(MERMAID_JS)
@@ -75,32 +95,162 @@ def stage_mermaid(directory):
     shutil.copy2(MERMAID_JS, dest)
 
 
-def claude_files():
+AGY_DIR = os.path.join(HOME, ".gemini/antigravity-cli")
+AGY_DB = os.path.join(AGY_DIR, "conversation_summaries.db")
+_CODEX_CWD_CACHE = {}
+_AGY_DB_CACHE = {"key": None, "rows": []}
+
+
+def claude_dir_for(cwd):
+    return os.path.join(HOME, ".claude/projects", re.sub(r"[^A-Za-z0-9]", "-", cwd))
+
+
+def claude_files(cwd=None):
+    if cwd is not None:
+        d = claude_dir_for(cwd)
+        return glob.glob(os.path.join(d, "*.jsonl")) if os.path.isdir(d) else []
     return glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl"))
 
 
-def codex_files():
-    return glob.glob(os.path.join(HOME, ".codex/sessions/*/*/*/*.jsonl"))
-
-
-def claude_cwd_match(path, cwd):
-    return os.path.basename(os.path.dirname(path)) == re.sub(r"[^A-Za-z0-9]", "-", cwd)
+def codex_recent_files(limit=30):
+    root = os.path.join(HOME, ".codex/sessions")
+    found = []
+    try:
+        years = sorted(os.scandir(root), key=lambda e: e.name, reverse=True)
+        for y in years:
+            if not y.is_dir():
+                continue
+            for m in sorted(os.scandir(y.path), key=lambda e: e.name, reverse=True):
+                if not m.is_dir():
+                    continue
+                for d in sorted(os.scandir(m.path), key=lambda e: e.name, reverse=True):
+                    if not d.is_dir():
+                        continue
+                    day_files = sorted(
+                        (e for e in os.scandir(d.path) if e.name.endswith(".jsonl")),
+                        key=lambda e: e.stat().st_mtime,
+                        reverse=True,
+                    )
+                    found.extend(e.path for e in day_files)
+                    if len(found) >= limit:
+                        return found[:limit]
+    except OSError:
+        pass
+    return found
 
 
 def codex_cwd(path):
+    if path in _CODEX_CWD_CACHE:
+        return _CODEX_CWD_CACHE[path]
+    cwd = None
     try:
         with open(path) as f:
             for _ in range(5):
                 d = json.loads(f.readline() or "{}")
                 if d.get("type") == "session_meta":
-                    return d.get("payload", {}).get("cwd")
+                    cwd = d.get("payload", {}).get("cwd")
+                    break
     except Exception:
         pass
+    _cache_set(_CODEX_CWD_CACHE, path, cwd)
+    return cwd
+
+
+def _parse_workspace_uris(raw):
+    if not raw:
+        return []
+    try:
+        uris = json.loads(raw)
+    except ValueError:
+        return []
+    from urllib.parse import unquote
+    out = []
+    for u in uris if isinstance(uris, list) else []:
+        if isinstance(u, str) and u.startswith("file://"):
+            out.append(os.path.normpath(unquote(u[7:])))
+    return out
+
+
+def _agy_transcript_for(conv_id):
+    logs = os.path.join(AGY_DIR, "brain", conv_id, ".system_generated", "logs")
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        p = os.path.join(logs, name)
+        if os.path.isfile(p):
+            return p
     return None
 
 
+def _agy_summaries():
+    if not os.path.isfile(AGY_DB):
+        return []
+    key = []
+    for p in (AGY_DB, AGY_DB + "-wal"):
+        try:
+            st = os.stat(p)
+            key.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            key.append(None)
+    key = tuple(key)
+    if key == _AGY_DB_CACHE["key"]:
+        return _AGY_DB_CACHE["rows"]
+    import sqlite3
+    rows = []
+    try:
+        con = sqlite3.connect(f"file:{AGY_DB}?mode=ro", uri=True, timeout=2.0)
+        try:
+            q = ("SELECT conversation_id, workspace_uris FROM conversation_summaries "
+                 "WHERE parent_conversation_id = '' ORDER BY last_modified_time DESC LIMIT 100")
+            for cid, uris in con.execute(q):
+                rows.append((cid, _parse_workspace_uris(uris)))
+        finally:
+            con.close()
+    except Exception:
+        return _AGY_DB_CACHE["rows"]
+    _AGY_DB_CACHE["key"] = key
+    _AGY_DB_CACHE["rows"] = rows
+    return rows
+
+
+def agy_candidates(cwd):
+    norm_cwd = os.path.normpath(cwd)
+    local, other = [], []
+    for cid, paths in _agy_summaries():
+        is_local = norm_cwd in paths
+        if not is_local and other:
+            continue
+        p = _agy_transcript_for(cid)
+        if not p:
+            continue
+        if is_local:
+            local.append(p)
+        else:
+            other.append(p)
+    return local, other
+
+
+def session_id(path):
+    norm = os.path.normpath(path)
+    parts = norm.split(os.sep)
+    if ".system_generated" in parts:
+        idx = parts.index(".system_generated")
+        if idx > 0:
+            raw = parts[idx - 1]
+            return re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    raw = os.path.splitext(os.path.basename(norm))[0]
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw) or "default"
+
+
+def session_cache_dir(sess):
+    return os.path.join(OUT_DIR, session_id(sess)) if sess else OUT_DIR
+
+
 def session_cwd(path):
-    """The folder the agent worked in, for resolving relative image paths."""
+    if os.path.sep + ".system_generated" + os.path.sep in path:
+        cid = session_id(path)
+        for c, paths in _agy_summaries():
+            if c == cid and paths:
+                return paths[0]
+        return os.getcwd()
     try:
         with open(path, errors="replace") as f:
             for _, line in zip(range(200), f):
@@ -113,45 +263,149 @@ def session_cwd(path):
     return None
 
 
-def pick_session(args):
+def _enabled_sources(args):
+    chosen = {s for s, on in (("claude", args.claude), ("codex", args.codex), ("agy", args.agy)) if on}
+    return chosen or {"claude", "codex", "agy"}
+
+
+_HAS_ASSISTANT_CACHE = {}
+
+
+def has_assistant(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _HAS_ASSISTANT_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    ok = next(assistant_texts(path), None) is not None
+    _cache_set(_HAS_ASSISTANT_CACHE, path, (sig, ok))
+    return ok
+
+
+def _pick_newest(paths):
+    if not paths:
+        return None
+    ranked = sorted(paths, key=os.path.getmtime, reverse=True)
+    for p in ranked:
+        if has_assistant(p):
+            return p
+    return ranked[0]
+
+
+def pick_session(args, allow_fallback=True):
     if args.session:
         return args.session
     cwd = os.getcwd()
-    cands = []
-    if not args.codex:
-        cands += [(p, claude_cwd_match(p, cwd)) for p in claude_files()]
-    if not args.claude:
-        recent = sorted(codex_files(), key=os.path.getmtime, reverse=True)[:30]
-        cands += [(p, codex_cwd(p) == cwd) for p in recent]
-    if not cands:
-        sys.exit("rex-preview: no Claude/Codex transcripts found")
-    local = [p for p, ok in cands if ok]
-    pool = local or [p for p, _ in cands]
-    return max(pool, key=os.path.getmtime)
+    sources = _enabled_sources(args)
+    local, fallback = [], []
+    if "claude" in sources:
+        local += claude_files(cwd)
+    if "codex" in sources:
+        for p in codex_recent_files(30):
+            (local if codex_cwd(p) == cwd else fallback).append(p)
+    if "agy" in sources:
+        a_local, a_other = agy_candidates(cwd)
+        local += a_local
+        fallback += a_other
+    if local:
+        return _pick_newest(local)
+    if not allow_fallback:
+        return None
+    if "claude" in sources:
+        fallback += claude_files(None)
+    return _pick_newest(fallback)
 
 
-def assistant_texts(path):
-    """Yield the text of each assistant message, oldest first."""
+def _claude_msg(d):
+    if d.get("isSidechain") or d.get("isMeta"):
+        return None, "", []
+    role = d.get("type")
+    parts = d.get("message", {}).get("content", [])
+    if isinstance(parts, str):
+        return role, parts, []
+    if not isinstance(parts, list):
+        return None, "", []
+    texts, images = [], []
+    for c in parts:
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t == "text":
+            texts.append(c.get("text", ""))
+        elif t == "image":
+            src = c.get("source") or {}
+            if src.get("type") == "base64" and src.get("data"):
+                mt = src.get("media_type") or "image/png"
+                images.append(("b64image", f"data:{mt};base64,{src['data']}"))
+    return role, "\n".join(texts), images
+
+
+def _codex_parts(parts, images, texts):
+    for c in parts if isinstance(parts, list) else []:
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t in ("output_text", "input_text"):
+            texts.append(c.get("text", ""))
+        elif t == "input_image":
+            url = c.get("image_url") or ""
+            if url.startswith("data:image/"):
+                images.append(("b64image", url))
+            elif url:
+                images.append(("image_ref", url))
+
+
+def _codex_msg(d):
+    p = d.get("payload", {})
+    pt = p.get("type")
+    if pt == "message" and p.get("role") in ("assistant", "user"):
+        texts, images = [], []
+        _codex_parts(p.get("content"), images, texts)
+        return p["role"], "\n".join(texts), images
+    if pt == "custom_tool_call_output":
+        texts, images = [], []
+        _codex_parts(p.get("output"), images, texts)
+        if images:
+            return "assistant", "\n".join(texts), images
+    return None, "", []
+
+
+def _agy_msg(d):
+    role = "assistant" if d.get("type") == "PLANNER_RESPONSE" else "user"
+    return role, d.get("content") or "", []
+
+
+_MSG_EXTRACTORS = {
+    "assistant": _claude_msg,
+    "user": _claude_msg,
+    "response_item": _codex_msg,
+    "PLANNER_RESPONSE": _agy_msg,
+    "USER_INPUT": _agy_msg,
+}
+
+
+def session_messages(path):
     with open(path, errors="replace") as f:
         for line in f:
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if d.get("type") == "assistant":  # Claude Code
-                if d.get("isSidechain"):
-                    continue
-                parts = d.get("message", {}).get("content", [])
-                text = "\n".join(c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") == "text")
-            elif d.get("type") == "response_item":  # Codex
-                p = d.get("payload", {})
-                if p.get("type") != "message" or p.get("role") != "assistant":
-                    continue
-                text = "\n".join(c.get("text", "") for c in p.get("content", []) if c.get("type") == "output_text")
-            else:
+            fn = _MSG_EXTRACTORS.get(d.get("type"))
+            if fn is None:
                 continue
-            if text:
-                yield text
+            role, text, images = fn(d)
+            if role and (text or images):
+                yield role, text, images
+
+
+def assistant_texts(path):
+    for role, text, _ in session_messages(path):
+        if role == "assistant" and text:
+            yield text
 
 
 def blocks_from_session(path, all_blocks):
@@ -222,8 +476,10 @@ def cmd_once(args):
         text = sys.stdin.read() if args.file == "-" else open(args.file).read()
         blocks, title = [b for _, b in FENCE.findall(text)], os.path.basename(args.file)
     else:
-        sess = pick_session(args)
-        blocks, title = blocks_from_session(sess, args.all), os.path.basename(sess)
+        sess = pick_session(args, allow_fallback=True)
+        if not sess:
+            sys.exit("rex-preview: no Claude/Codex/agy transcripts found")
+        blocks, title = blocks_from_session(sess, args.all), session_id(sess)
     if not blocks:
         sys.exit("rex-preview: no mermaid blocks found")
     stage_mermaid(OUT_DIR)
@@ -235,12 +491,24 @@ def cmd_once(args):
 
 
 def cmd_watch(args):
-    stage_mermaid(DATA_DIR)  # downloads it on first use
-    state = {"version": 0, "html": render([], "waiting…", 0), "key": None}
+    ensure_mermaid()
+    state = {"version": 0, "html": render([], "waiting…", 0), "key": None, "sess": None, "scanned": 0.0}
 
     def refresh():
-        sess = pick_session(args)
-        key = (sess, os.path.getmtime(sess))
+        now = time.monotonic()
+        sess = state["sess"]
+        if sess is None or (now - state["scanned"] >= 5.0):
+            state["scanned"] = now
+            sess = pick_session(args, allow_fallback=True)
+        if not sess:
+            return
+        try:
+            fs = os.stat(sess)
+        except OSError:
+            state["sess"] = None
+            return
+        state["sess"] = sess
+        key = (sess, fs.st_mtime_ns, fs.st_size)
         if key == state["key"]:
             return
         state["key"] = key
@@ -249,9 +517,10 @@ def cmd_watch(args):
         if sig != state.get("sig"):
             state["sig"] = sig
             state["version"] += 1
-            state["html"] = render(blocks, os.path.basename(sess), state["version"])
+            title = session_id(sess)
+            state["html"] = render(blocks, title, state["version"])
             if blocks:
-                print(f"[{time.strftime('%H:%M:%S')}] {len(blocks)} diagram(s) from {os.path.basename(sess)}", flush=True)
+                print(f"[{time.strftime('%H:%M:%S')}] {len(blocks)} diagram(s) from {title}", flush=True)
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -288,39 +557,45 @@ def cmd_watch(args):
         srv.shutdown()
 
 
-# ---------------------------------------------------------------- terminal pane
-SHOT_SCALE = 2  # PNG is rendered at 2x the page size (x the display backing scale)
-SHOT_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
-<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">
-<pre class="mermaid">{src}</pre></div>
-<script src="mermaid.min.js"></script>
-<script type="module">
-mermaid.initialize({{startOnLoad:false, securityLevel:"strict"}});
-try {{
-  await mermaid.run();
-  // mermaid shrinks the SVG to its container (useMaxWidth); restore the natural size.
-  for (const svg of document.querySelectorAll("#d svg")) {{
+SHOT_SCALE = 1
+_HTML_HEAD = '<!DOCTYPE html><html><head><meta charset="utf-8"></head>\n<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">'
+_MERMAID_SVG_FIX_JS = """for (const svg of document.querySelectorAll("#d svg")) {
     const vb = svg.viewBox.baseVal;
-    if (vb && vb.width) {{
+    if (vb && vb.width) {
       svg.style.maxWidth = "none";
       svg.setAttribute("width", vb.width);
       svg.setAttribute("height", vb.height);
-    }}
-  }}
+    }
+  }
   const r = document.getElementById("d").getBoundingClientRect();
-  document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);
-}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}
-</script></body></html>"""
+  const res = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);"""
 
+SHOT_HTML = (
+    _HTML_HEAD + '\n<pre class="mermaid">{src}</pre></div>\n<script src="mermaid.min.js"></script>\n'
+    '<script type="module">\nmermaid.initialize({{startOnLoad:false, securityLevel:"strict"}});\ntry {{\n'
+    '  await mermaid.run();\n  // mermaid shrinks the SVG to its container (useMaxWidth); restore the natural size.\n  '
+    + _MERMAID_SVG_FIX_JS.replace("{", "{{").replace("}", "}}")
+    + '\n  document.title = res;\n}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}\n</script></body></html>'
+)
 
-WEBKIT_JS = r"""// osascript -l JavaScript render.js IN.html OUT.png
-ObjC.import('Cocoa');
+WORKER_HTML = (
+    _HTML_HEAD + '</div>\n<script src="mermaid.min.js"></script>\n<script>\n'
+    'mermaid.initialize({startOnLoad:false, securityLevel:"strict"});\n'
+    'window.__renderMermaid = async function(id, src) {\n  const prefix = "R:" + id + ":";\n'
+    '  document.title = prefix + "BUSY";\n'
+    '  const d = document.getElementById("d");\n  d.innerHTML = "";\n'
+    '  const pre = document.createElement("pre");\n  pre.className = "mermaid";\n'
+    '  pre.textContent = src;\n  d.appendChild(pre);\n  try {\n    await mermaid.run({nodes:[pre]});\n    '
+    + _MERMAID_SVG_FIX_JS
+    + '\n    document.title = prefix + res;\n  } catch (e) {\n    document.title = prefix + "ERR:" + (e.message || e);\n  }\n};\n'
+    'document.title = "READY";\n</script></body></html>'
+)
+
+_JXA_WINDOW_SETUP = r"""ObjC.import('Cocoa');
 ObjC.import('WebKit');
 
-function run(argv) {
-  const [input, output, scaleArg] = argv;
-  const scale = Number(scaleArg) || 1;  // snapshot width multiplier (vector re-render)
-  const app = $.NSApplication.sharedApplication;
+function makeWebView() {
+  $.NSApplication.sharedApplication;
   const cfg = $.WKWebViewConfiguration.alloc.init;
   const web = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, 1600, 1200), cfg);
   // An offscreen window so WebKit actually lays out and paints.
@@ -328,31 +603,42 @@ function run(argv) {
     $.NSMakeRect(-10000, -10000, 1600, 1200), 0, $.NSBackingStoreBuffered, false);
   win.contentView = web;
   win.orderBack(null);
-
-  const url = $.NSURL.fileURLWithPath(input);
-  web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
-
   const loop = $.NSRunLoop.currentRunLoop;
   const spin = (sec) => loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(sec));
+  return { win, web, spin };
+}
+
+function capturePng(win, web, spin, scale, output, prefix) {
+  const sizePrefix = prefix + 'SIZE:';
+  const errPrefix = prefix + 'ERR:';
   const deadline = Date.now() + 15000;
   let title = '';
   while (Date.now() < deadline) {
-    spin(0.1);
+    spin(0.015);
     title = ObjC.unwrap(web.title) || '';
-    if (title.startsWith('SIZE:') || title.startsWith('ERR:')) break;
+    if (title.startsWith(sizePrefix) || title.startsWith(errPrefix)) break;
   }
-  if (!title.startsWith('SIZE:')) return 'ERR:' + (title.replace(/^ERR:/, '') || 'timeout');
-  const [w, h] = title.slice(5).split('x').map(Number);
+  if (!title.startsWith(sizePrefix)) {
+    return 'ERR:' + (title.startsWith(errPrefix) ? title.slice(errPrefix.length) : 'timeout');
+  }
+  const [w, h] = title.slice(sizePrefix.length).split('x').map(Number);
+
+  const bw = Math.max(1600, w), bh = Math.max(1200, h);
+  const cur = web.frame.size;
+  if (Number(cur.width) !== bw || Number(cur.height) !== bh) {
+    win.setContentSize($.NSMakeSize(bw, bh));
+    web.frame = $.NSMakeRect(0, 0, bw, bh);
+    spin(0.02);
+  }
 
   const snap = $.WKSnapshotConfiguration.alloc.init;
   snap.rect = $.NSMakeRect(0, 0, w, h);
-  snap.snapshotWidth = w * scale;
+  snap.snapshotWidth = Math.min(w * scale, 2400);
   let image = null, done = false;
   web.takeSnapshotWithConfigurationCompletionHandler(snap, (img, err) => { image = img; done = true; });
-  while (!done && Date.now() < deadline) spin(0.05);
+  while (!done && Date.now() < deadline) spin(0.015);
   if (!image) return 'ERR:snapshot failed';
 
-  // NSImage -> PNG at the backing scale (2x on Retina).
   const rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
   png.writeToFileAtomically(output, true);
@@ -360,13 +646,161 @@ function run(argv) {
 }
 """
 
+_MERMAID_TEMPLATE_HASH = hashlib.sha1((SHOT_HTML + "\n" + WORKER_HTML + "\n" + _JXA_WINDOW_SETUP).encode()).hexdigest()
+
+WEBKIT_JS = _JXA_WINDOW_SETUP + r"""
+function run(argv) {
+  const [input, output, scaleArg] = argv;
+  const scale = Number(scaleArg) || 1;
+  const { win, web, spin } = makeWebView();
+  const url = $.NSURL.fileURLWithPath(input);
+  web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
+  return capturePng(win, web, spin, scale, output, '');
+}
+"""
+
+WEBKIT_WORKER_JS = "ObjC.import('Foundation');\n" + _JXA_WINDOW_SETUP + r"""
+function writeLine(fh, text) {
+  const data = $.NSString.stringWithString(text + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
+  fh.writeData(data);
+}
+
+function run(argv) {
+  const [workerHtml, scaleArg] = argv;
+  const scale = Number(scaleArg) || 1;
+  const stdin = $.NSFileHandle.fileHandleWithStandardInput;
+  const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
+  const { win, web, spin } = makeWebView();
+
+  const url = $.NSURL.fileURLWithPath(workerHtml);
+  web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
+  const bootDeadline = Date.now() + 15000;
+  while (Date.now() < bootDeadline) {
+    spin(0.015);
+    if ((ObjC.unwrap(web.title) || '') === 'READY') break;
+  }
+  if ((ObjC.unwrap(web.title) || '') !== 'READY') {
+    writeLine(stdout, 'ERR:worker boot timeout');
+    return;
+  }
+  writeLine(stdout, 'READY');
+
+  let buf = '', reqId = 0;
+  while (true) {
+    const chunk = stdin.availableData;
+    if (!chunk || Number(chunk.length) === 0) break;
+    const str = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunk, $.NSUTF8StringEncoding)) || '';
+    buf += str;
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const req = JSON.parse(line);
+        const id = ++reqId;
+        const js = 'window.__renderMermaid(' + id + ',' + JSON.stringify(req.src || '') + ');';
+        web.evaluateJavaScriptCompletionHandler(js, (res, err) => {});
+        writeLine(stdout, capturePng(win, web, spin, scale, req.out, 'R:' + id + ':'));
+      } catch (e) {
+        writeLine(stdout, 'ERR:' + (e.message || e));
+      }
+    }
+  }
+}
+"""
+
+
+def _write_if_changed(path, content):
+    try:
+        with open(path) as f:
+            if f.read() == content:
+                return
+    except OSError:
+        pass
+    with open(path, "w") as f:
+        f.write(content)
+
+
+class MermaidWorker:
+    IDLE_SEC = 120.0
+    MAX_RENDERS = 30
+
+    def __init__(self):
+        self.proc = None
+        self.count = 0
+        self.last_used = 0.0
+
+    def _ensure(self):
+        if self.proc is not None and (self.proc.poll() is not None or self.count >= self.MAX_RENDERS):
+            self.close()
+        if self.proc is not None:
+            return True
+        stage_mermaid(OUT_DIR)
+        page = os.path.join(OUT_DIR, "worker.html")
+        script = os.path.join(OUT_DIR, "worker.js")
+        _write_if_changed(page, WORKER_HTML)
+        _write_if_changed(script, WEBKIT_WORKER_JS)
+        try:
+            self.proc = subprocess.Popen(
+                ["osascript", "-l", "JavaScript", script, page, str(SHOT_SCALE)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+            )
+            if self.proc.stdout.readline().strip() != "READY":
+                self.close()
+                return False
+            self.count = 0
+            self.last_used = time.monotonic()
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def render(self, src, png):
+        if sys.platform != "darwin" or not self._ensure():
+            return "unavailable", None
+        os.makedirs(os.path.dirname(png), exist_ok=True)
+        try:
+            self.proc.stdin.write(json.dumps({"src": src, "out": png}) + "\n")
+            self.proc.stdin.flush()
+            resp = self.proc.stdout.readline().strip()
+            self.count += 1
+            self.last_used = time.monotonic()
+            if resp.startswith("OK:") and os.path.exists(png):
+                return "ok", None
+            if resp.startswith("ERR:"):
+                return "err", resp[4:] or "render failed"
+            self.close()
+            return "unavailable", None
+        except OSError:
+            self.close()
+            return "unavailable", None
+
+    def maybe_idle_close(self, now):
+        if self.proc is not None and (now - self.last_used >= self.IDLE_SEC):
+            self.close()
+
+    def close(self):
+        p, self.proc, self.count = self.proc, None, 0
+        if p is None:
+            return
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
 
 def render_webkit(page, png):
-    """macOS built-in WebKit through JXA: no browser needed. Returns an error or None."""
+    os.makedirs(OUT_DIR, exist_ok=True)
     script = os.path.join(OUT_DIR, "render.js")
-    if not os.path.exists(script) or open(script).read() != WEBKIT_JS:
-        with open(script, "w") as f:
-            f.write(WEBKIT_JS)
+    _write_if_changed(script, WEBKIT_JS)
     try:
         r = subprocess.run(["osascript", "-l", "JavaScript", script, page, png, str(SHOT_SCALE)],
                            capture_output=True, text=True, timeout=30)
@@ -376,9 +810,6 @@ def render_webkit(page, png):
     return None if out.startswith("OK:") and os.path.exists(png) else (out.removeprefix("ERR:") or "WebKit failed")
 
 
-# One page renderer per platform: each loads an HTML page whose script sets the
-# title to SIZE:WxH (or ERR:message) and saves a PNG of that box, SHOT_SCALE times
-# its size. Windows (WebView2) and Linux (WebKitGTK) go here when supported.
 RENDERERS = {"darwin": render_webkit}
 
 
@@ -389,21 +820,157 @@ def render_page(page, png):
     return fn(page, png)
 
 
-def png_path(src):
-    """Where the PNG for this source is (or will be) cached."""
-    import hashlib
-    h = hashlib.sha1(f"{mermaid_version()}\n{SHOT_SCALE}\n{hashlib.sha1(SHOT_HTML.encode()).hexdigest()}\n{src}".encode()).hexdigest()[:16]
-    return os.path.join(OUT_DIR, "png", h + ".png")
+def png_path(src, cache_dir):
+    h = hashlib.sha1(f"{mermaid_version()}\n{SHOT_SCALE}\n{_MERMAID_TEMPLATE_HASH}\n{src}".encode()).hexdigest()[:16]
+    return os.path.join(cache_dir, f"mmd-{h}.png")
 
 
-def render_png(src):
-    """Render one mermaid source to PNG with the platform's renderer, cached by content."""
-    d = os.path.join(OUT_DIR, "png")
-    stage_mermaid(d)
-    png = png_path(src)
-    page = png[:-4] + ".html"
+WORKER_SOCK = os.path.join(OUT_DIR, "worker.sock")
+WORKER_IDLE_SEC = 300.0
+
+
+def _daemon_request(payload, timeout=25.0):
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(WORKER_SOCK)
+        s.sendall(payload)
+        resp = b""
+        while b"\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        return resp.decode(errors="ignore").strip()
+
+
+def _stop_worker_daemon():
+    try:
+        _daemon_request(b'{"cmd":"stop"}\n', timeout=1.0)
+    except OSError:
+        pass
+
+
+def cmd_worker():
+    import select, signal, socket
+    os.makedirs(OUT_DIR, exist_ok=True)
+    try:
+        _daemon_request(b'{"cmd":"ping"}\n', timeout=0.2)
+        return
+    except OSError:
+        try:
+            os.remove(WORKER_SOCK)
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(WORKER_SOCK)
+        os.chmod(WORKER_SOCK, 0o600)
+        srv.listen(8)
+    except OSError:
+        srv.close()
+        return
+
+    worker = MermaidWorker()
+    stop = [False]
+    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
+    signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
+    last_req = time.monotonic()
+    try:
+        while not stop[0]:
+            now = time.monotonic()
+            worker.maybe_idle_close(now)
+            if now - last_req >= WORKER_IDLE_SEC:
+                break
+            wait = WORKER_IDLE_SEC - (now - last_req)
+            if worker.proc is not None:
+                wait = min(wait, max(0.1, worker.IDLE_SEC - (now - worker.last_used)))
+            r, _, _ = select.select([srv], [], [], wait)
+            if not r:
+                continue
+            conn, _ = srv.accept()
+            last_req = time.monotonic()
+            with conn:
+                conn.settimeout(25.0)
+                buf = b""
+                while b"\n" not in buf and len(buf) < 4_000_000:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf:
+                    continue
+                try:
+                    req = json.loads(buf.split(b"\n", 1)[0].decode())
+                except ValueError:
+                    conn.sendall(b"ERR:bad request\n")
+                    continue
+                cmd = req.get("cmd")
+                if cmd == "ping":
+                    conn.sendall(b"OK\n")
+                    continue
+                if cmd == "stop":
+                    conn.sendall(b"OK\n")
+                    break
+                status, err = worker.render(req.get("src", ""), req.get("out", ""))
+                if status == "ok":
+                    conn.sendall(b"OK\n")
+                elif status == "err":
+                    conn.sendall(f"ERR:{err}\n".encode())
+                else:
+                    conn.sendall(b"FAIL\n")
+    finally:
+        worker.close()
+        srv.close()
+        try:
+            os.remove(WORKER_SOCK)
+        except OSError:
+            pass
+
+
+def render_via_daemon(src, png):
+    if sys.platform != "darwin":
+        return "unavailable", None
+    os.makedirs(os.path.dirname(png), exist_ok=True)
+    payload = (json.dumps({"src": src, "out": png}) + "\n").encode()
+    for attempt in range(2):
+        try:
+            resp = _daemon_request(payload)
+            if resp == "OK" and os.path.exists(png):
+                return "ok", None
+            if resp.startswith("ERR:"):
+                return "err", resp[4:] or "render failed"
+            return "unavailable", None
+        except OSError:
+            if attempt > 0:
+                return "unavailable", None
+            try:
+                os.remove(WORKER_SOCK)
+            except OSError:
+                pass
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "_worker"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not os.path.exists(WORKER_SOCK):
+                time.sleep(0.02)
+    return "unavailable", None
+
+
+def render_png(src, cache_dir, png=None):
+    os.makedirs(cache_dir, exist_ok=True)
+    png = png or png_path(src, cache_dir)
     if os.path.exists(png):
         return png, None
+    status, err = render_via_daemon(src, png)
+    if status == "ok":
+        return png, None
+    if status == "err":
+        return None, err
+    stage_mermaid(cache_dir)
+    page = png[:-4] + ".html"
     with open(page, "w") as f:
         f.write(SHOT_HTML.format(src=html.escape(src)))
     err = render_page(page, png)
@@ -417,7 +984,6 @@ def png_size(path):
 
 
 def term_geometry():
-    """Columns, rows, and the cell's width/height ratio."""
     import fcntl, struct, termios
     try:
         rows, cols, xpx, ypx = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
@@ -428,15 +994,14 @@ def term_geometry():
 
 
 def fit(png, cols, rows, ratio, cell_px):
-    """Largest cell box with the image's aspect that fits; never past 1:1 pixels."""
     w, h = png_size(png)
     c = cols
     r = c * ratio * h / w
     if r > rows:
         r = rows
         c = r * w / (h * ratio)
-    if cell_px and c > w / cell_px:
-        c = w / cell_px
+    if cell_px and c > 2 * w / cell_px:
+        c = 2 * w / cell_px
         r = c * ratio * h / w
     return max(1, int(c)), max(1, int(r))
 
@@ -459,51 +1024,73 @@ def kitty_image(path, cols, rows):
 
 IMAGE_EXT = r"(?:png|jpe?g|gif|webp|heic|tiff?|bmp|svg)"
 IMAGE_REFS = [
-    re.compile(r"!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)"),               # ![alt](path), [name](path)
-    re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),          # `path with spaces.png`
+    re.compile(r"!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)"),
+    re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),
     re.compile(r"(?<![\w/`(\[])((?:~|\.{1,2})?/[^\s`'\"()<>\[\]]+?\." + IMAGE_EXT + r")(?![\w])", re.I),
 ]
 
 
 def find_images(text, cwd):
-    """Existing image files the text refers to, as (offset, absolute path)."""
     found, seen = [], set()
     for rx in IMAGE_REFS:
         for m in rx.finditer(text):
-            ref = m.group(1).strip().strip("'\"")
-            if ref.startswith("file://"):
-                from urllib.parse import unquote
-                ref = unquote(ref[7:])
-            if not re.search(r"\." + IMAGE_EXT + r"$", ref, re.I) or "://" in ref:
-                continue
-            path = os.path.expanduser(ref)
-            if not os.path.isabs(path):
-                if not cwd:
-                    continue
-                path = os.path.join(cwd, path)
-            path = os.path.normpath(path)
-            if path not in seen and os.path.isfile(path):
+            path = _resolve_image_ref(m.group(1), cwd)
+            if path and path not in seen:
                 seen.add(path)
                 found.append((m.start(1), path))
     return found
 
 
+class SessionItem(NamedTuple):
+    role: str
+    answer: int
+    answers: int
+    index: int
+    in_answer: int
+    kind: str
+    value: str
+
+
+def _resolve_image_ref(ref, cwd):
+    ref = ref.strip().strip("'\"")
+    if ref.startswith("file://"):
+        from urllib.parse import unquote
+        ref = unquote(ref[7:])
+    if not re.search(r"\." + IMAGE_EXT + r"$", ref, re.I) or "://" in ref:
+        return None
+    path = os.path.expanduser(ref)
+    if not os.path.isabs(path):
+        if not cwd:
+            return None
+        path = os.path.join(cwd, path)
+    path = os.path.normpath(path)
+    return path if os.path.isfile(path) else None
+
+
 def session_items(path):
-    """Every diagram and image in the session, in order, as
-    (answer no., answers, no. in answer, in answer, kind, value)."""
     cwd = session_cwd(path)
     groups = []
-    for text in assistant_texts(path):
-        refs = [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
+    for role, text, inline in session_messages(path):
+        refs = []
+        if role == "assistant":
+            refs += [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
         refs += [(at, "image", p) for at, p in find_images(text, cwd)]
+        offset = len(text)
+        for kind, val in inline:
+            if kind == "b64image":
+                refs.append((offset, "b64image", val))
+            elif kind == "image_ref":
+                resolved = _resolve_image_ref(val, cwd)
+                if resolved:
+                    refs.append((offset, "image", resolved))
+            offset += 1
         if refs:
-            groups.append([(kind, value) for _, kind, value in sorted(refs)])
-    return [(a, len(groups), i, len(g), kind, value)
-            for a, g in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
+            groups.append((role, [(kind, value) for _, kind, value in sorted(refs)]))
+    return [SessionItem(role, a, len(groups), i, len(g), kind, value)
+            for a, (role, g) in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
 
 
-# ---------------------------------------------------------------- images
-MAX_IMAGE_PX = 2400  # larger pictures are scaled down before they go to the terminal
+MAX_IMAGE_PX = 2400
 SVG_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
 <body style="margin:0;background:#fff"><img id="d" src="{src}" style="display:block">
 <script>
@@ -524,7 +1111,6 @@ def image_size(path):
 
 
 def convert_sips(src, dest):
-    """macOS: any picture sips reads -> PNG, at most MAX_IMAGE_PX a side."""
     w, h = image_size(src)
     cmd = ["sips", "-s", "format", "png"]
     if max(w, h) > MAX_IMAGE_PX:
@@ -533,30 +1119,37 @@ def convert_sips(src, dest):
     return None if r.returncode == 0 and os.path.exists(dest) else (r.stderr.strip() or "cannot convert the image")
 
 
-IMAGE_CONVERTERS = {"darwin": convert_sips}  # one per platform, like RENDERERS
+IMAGE_CONVERTERS = {"darwin": convert_sips}
 
 
-def image_png_path(path):
-    import hashlib
+def image_png_path(path, cache_dir):
     st = os.stat(path)
     h = hashlib.sha1(f"{path}\n{st.st_mtime_ns}\n{st.st_size}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
-    return os.path.join(OUT_DIR, "img", h + ".png")
+    return os.path.join(cache_dir, f"img-{h}.png")
 
 
-def image_png(path):
-    """A PNG the terminal can show for this picture: the file itself when it is a
-    small enough PNG, else a converted copy (cached)."""
+def _is_direct_png(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    w = int.from_bytes(head[16:20], "big")
+    h = int.from_bytes(head[20:24], "big")
+    return max(w, h) <= MAX_IMAGE_PX
+
+
+def image_png(path, cache_dir, cached_only=False):
     try:
-        with open(path, "rb") as f:
-            is_png = f.read(8) == b"\x89PNG\r\n\x1a\n"
+        if _is_direct_png(path):
+            return path, None
+        dest = image_png_path(path, cache_dir)
     except OSError as e:
         return None, str(e)
-    if is_png and max(png_size(path)) <= MAX_IMAGE_PX:
-        return path, None
-    dest = image_png_path(path)
     if os.path.exists(dest):
         return dest, None
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if cached_only:
+        return None, None
+    os.makedirs(cache_dir, exist_ok=True)
     if path.lower().endswith(".svg"):
         import shutil
         copy = dest[:-4] + ".svg"
@@ -571,127 +1164,263 @@ def image_png(path):
     return (dest, None) if err is None else (None, err)
 
 
-def item_png(kind, value, cached_only=False):
-    """(png, error) for a preview item; with cached_only, (None, None) if it needs work."""
+def b64_image_png(data_uri, cache_dir, cached_only=False):
+    h = hashlib.sha1(f"{data_uri}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
+    dest = os.path.join(cache_dir, f"usr-{h}.png")
+    if os.path.exists(dest):
+        return dest, None
+    if cached_only:
+        return None, None
+    import base64
+    header, _, b64 = data_uri.partition(",")
+    if not b64:
+        return None, "invalid inline image"
+    try:
+        raw = base64.b64decode(b64)
+    except Exception as e:
+        return None, str(e)
+    os.makedirs(cache_dir, exist_ok=True)
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        w = int.from_bytes(raw[16:20], "big")
+        h_px = int.from_bytes(raw[20:24], "big")
+        if max(w, h_px) <= MAX_IMAGE_PX:
+            with open(dest, "wb") as f:
+                f.write(raw)
+            return dest, None
+    ext = "png"
+    m = re.match(r"data:image/([A-Za-z0-9+.-]+)", header)
+    if m:
+        ext = m.group(1).split("+")[0].lower()
+        if ext == "jpeg":
+            ext = "jpg"
+    tmp = os.path.join(cache_dir, f"usr-{h}.raw.{ext}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        fn = IMAGE_CONVERTERS.get(sys.platform)
+        err = fn(tmp, dest) if fn else f"images are not supported on {sys.platform} yet"
+        return (dest, None) if err is None else (None, err)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def item_png(kind, value, cache_dir, cached_only=False):
     if kind == "mermaid":
-        png = png_path(value)
+        png = png_path(value, cache_dir)
         if os.path.exists(png):
             return png, None
-        return (None, None) if cached_only else render_png(value)
-    try:
-        if cached_only and not os.path.exists(image_png_path(value)):
-            with open(value, "rb") as f:
-                ready = f.read(8) == b"\x89PNG\r\n\x1a\n" and max(png_size(value)) <= MAX_IMAGE_PX
-            if not ready:
-                return None, None
-    except OSError as e:
-        return None, str(e)
-    return image_png(value)
+        return (None, None) if cached_only else render_png(value, cache_dir, png=png)
+    if kind == "b64image":
+        return b64_image_png(value, cache_dir, cached_only=cached_only)
+    return image_png(value, cache_dir, cached_only=cached_only)
 
 
-KEYS = {"\x1b[D": -1, "\x1bOD": -1, "h": -1, "k": -1, "\x1b[A": -1,
-        "\x1b[C": 1, "\x1bOC": 1, "l": 1, "j": 1, "\x1b[B": 1, " ": 1}
+CSI_U = re.compile(r"^\x1b\[([0-9:]+)(?:;([0-9:]*))?(?:;[0-9:]*)?u$")
+LEGACY_MOVES = {"\x1b[D": -1, "\x1bOD": -1, "\x1b[A": -1, "\x1bOA": -1, "h": -1, "k": -1,
+                "\x1b[C": 1, "\x1bOC": 1, "\x1b[B": 1, "\x1bOB": 1, "l": 1, "j": 1, " ": 1}
+KITTY_EVENT_RELEASE = 3
+KITTY_MOD_SHIFT = 1
+KITTY_MOD_CTRL = 4
+KEY_ESCAPE = 27
+
+SYNC_START = b"\x1b[?2026h"
+SYNC_END = b"\x1b[?2026l"
+ALT_SCREEN_ENTER = b"\x1b[?1049h"
+ALT_SCREEN_EXIT = b"\x1b[?1049l"
+CURSOR_HIDE = b"\x1b[?25l"
+CURSOR_SHOW = b"\x1b[?25h"
+KITTY_DISAMBIGUATE = 1
+KITTY_ALTERNATE_KEYS = 4
+KITTY_ALL_KEYS = 8
+KITTY_KB_PUSH = f"\x1b[>{KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS | KITTY_ALL_KEYS}u".encode()
+KITTY_KB_POP = b"\x1b[<u"
+
+
+def parse_key(raw):
+    m = CSI_U.match(raw)
+    if m:
+        parts = [int(x) if x else 0 for x in m.group(1).split(":")]
+        cp = parts[0] if parts else 0
+        base = parts[2] if len(parts) >= 3 else 0
+        mod_parts = [int(x) if x else 0 for x in (m.group(2) or "").split(":")]
+        mods = (mod_parts[0] - 1) if (mod_parts and mod_parts[0] > 0) else 0
+        if len(mod_parts) >= 2 and mod_parts[1] == KITTY_EVENT_RELEASE:
+            return None
+        keys = {c for c in (base, cp) if c}
+        if (mods & KITTY_MOD_CTRL) and (ord("c") in keys or ord("d") in keys):
+            return "quit"
+        if mods & ~KITTY_MOD_SHIFT:
+            return None
+        if KEY_ESCAPE in keys:
+            return "quit"
+        chars = {chr(c).lower() for c in keys if 0 < c < 0x110000}
+        if "q" in chars:
+            return "quit"
+        if "o" in chars:
+            return "open"
+        if "h" in chars or "k" in chars:
+            return -1
+        if "l" in chars or "j" in chars or " " in chars:
+            return 1
+        return None
+    if raw in ("\x1b", "\x03", "\x04") or raw.lower() == "q":
+        return "quit"
+    if raw.lower() == "o":
+        return "open"
+    return LEGACY_MOVES.get(raw) or LEGACY_MOVES.get(raw.lower())
 
 
 def cmd_view(args):
     import select, signal, termios, tty
     out = sys.stdout.buffer
     st = {"key": None, "sess": None, "items": [], "idx": 0, "dirty": True, "png": None,
-          "resized": 0.0, "polled": 0.0}
+          "resized": 0.0, "polled": 0.0, "scanned": 0.0, "title": None}
     signal.signal(signal.SIGWINCH, lambda *_: st.update(resized=time.monotonic()))
+
+    def set_title(title):
+        if title != st["title"]:
+            st["title"] = title
+            out.write(f"\x1b]0;{title}\x07".encode())
+            out.flush()
 
     def at(row, col, text=b""):
         return f"\x1b[{row};{col}H".encode() + text
 
     def frame(parts):
-        # synchronized output: the terminal shows the whole frame at once
-        out.write(b"\x1b[?2026h" + b"".join(parts) + b"\x1b[?2026l")
+        out.write(SYNC_START + b"".join(parts) + SYNC_END)
         out.flush()
 
     def draw():
         cols, rows, ratio, cell_px = term_geometry()
         items, idx = st["items"], st["idx"]
+        folder = os.path.basename(os.getcwd()) or os.getcwd()
+        sid_short = session_id(st["sess"])[:8] if st["sess"] else ""
+        set_title(f"preview · {folder} ({sid_short})" if sid_short else f"preview · {folder}")
         base = [b"\x1b[2J"]  # in Rex this also drops the previous image
         if not items:
-            name = os.path.basename(st["sess"] or "")
+            name = session_id(st["sess"]) if st["sess"] else folder
+            msg = "No diagrams or images yet..." if st["sess"] else f"Waiting for a session in {folder}..."
+            hint = "q close"
             frame(base + [at(1, 1, f"\x1b[1mpreview\x1b[0m \x1b[2m{name}\x1b[0m".encode()),
-                          at(rows // 2, max(1, (cols - 33) // 2), b"\x1b[2mNo diagrams or images yet...\x1b[0m")])
+                          at(rows // 2, max(1, (cols - len(msg)) // 2), f"\x1b[2m{msg}\x1b[0m".encode()),
+                          at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())])
             return
-        a, na, i, ni, kind, value = items[idx]
-        label = "mermaid" if kind == "mermaid" else os.path.basename(value)
-        head = f"\x1b[1mpreview\x1b[0m  answer {a}/{na} · {i}/{ni}  \x1b[2m{label}\x1b[0m"
+        item = items[idx]
+        if item.kind == "mermaid":
+            label = "mermaid"
+        elif item.kind == "b64image":
+            label = "pasted image"
+        else:
+            label = os.path.basename(item.value)
+        role_tag = " · you" if item.role == "user" else ""
+        head = f"\x1b[1mpreview\x1b[0m  {idx + 1}/{len(items)}{role_tag}  \x1b[2m{label}\x1b[0m"
         hint = "← → move · o open · q close"
         base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
-        png, err = item_png(kind, value, cached_only=True)
+        cache_dir = session_cache_dir(st["sess"])
+        png, err = item_png(item.kind, item.value, cache_dir, cached_only=True)
         if png is None and err is None:
             frame(base + [at(rows // 2, max(1, (cols - 12) // 2), b"\x1b[2mrendering...\x1b[0m")])
-            png, err = item_png(kind, value)
+            png, err = item_png(item.kind, item.value, cache_dir)
         if err:
             body = [at(3, 1, f"\x1b[31mcannot show it: {err}\x1b[0m".encode())]
-            if kind == "mermaid":
-                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(value.splitlines()[:rows - 6])]
+            if item.kind == "mermaid":
+                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(item.value.splitlines()[:rows - 6])]
             else:
-                body += [at(5, 1, value.encode())]
+                body += [at(5, 1, item.value.encode())]
             frame(base + body)
             return
-        st["png"] = value if kind == "image" else png
-        avail_r = rows - 3
-        c, r = fit(png, cols - 2, avail_r, ratio, cell_px)
-        top, left = 3 + (avail_r - r) // 2, 1 + (cols - c) // 2
+        st["png"] = item.value if item.kind == "image" else png
+        avail_r = max(1, rows - 2)
+        c, r = fit(png, cols, avail_r, ratio, cell_px)
+        top, left = 2 + (avail_r - r) // 2, 1 + (cols - c) // 2
         frame(base + [at(top, left, kitty_image(png, c, r))])
 
-    def refresh():
-        sess = pick_session(args)
-        key = (sess, os.path.getmtime(sess))
+    def refresh(now):
+        sess = st["sess"]
+        fs = None
+        if sess is not None and (now - st["scanned"] < 5.0):
+            try:
+                fs = os.stat(sess)
+            except OSError:
+                sess = None
+        if sess is None or (now - st["scanned"] >= 5.0):
+            st["scanned"] = now
+            sess = pick_session(args, allow_fallback=False)
+            fs = None
+        if not sess:
+            if st["sess"] is not None:
+                st.update(sess=None, key=None, items=[], idx=0, png=None, dirty=True)
+            return
+        if fs is None:
+            try:
+                fs = os.stat(sess)
+            except OSError:
+                return
+        key = (sess, fs.st_mtime_ns, fs.st_size)
         if key == st["key"]:
             return
         st["key"] = key
         items = session_items(sess)
         old = st["items"]
-        if sess != st["sess"] or [x[4:] for x in items] != [x[4:] for x in old]:
-            new_answer = sess != st["sess"] or (items and (not old or items[-1][1] != old[-1][1]))
+        if sess != st["sess"] or [(x.kind, x.value) for x in items] != [(x.kind, x.value) for x in old]:
+            new_answer = sess != st["sess"] or (items and (not old or items[-1].answers != old[-1].answers))
             st["sess"], st["items"] = sess, items
-            if new_answer and items:  # a new answer with something to show: jump to its first item
-                st["idx"] = next(n for n, x in enumerate(items) if x[0] == items[-1][0])
+            if new_answer and items:
+                st["idx"] = next(n for n, x in enumerate(items) if x.answer == items[-1].answer)
             st["idx"] = min(st["idx"], max(0, len(items) - 1))
             st["dirty"] = True
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    out.write(b"\x1b[?25l\x1b[2J\x1b[3J")
+    out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
+    out.flush()
+    # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
+    settle_until = time.monotonic() + 0.06
+    while time.monotonic() < settle_until:
+        cols, rows, _, cell_px = term_geometry()
+        if st["resized"] or (cell_px > 0 and (cols, rows) != (80, 24)):
+            st["resized"] = 0.0
+            break
+        time.sleep(0.01)
     try:
         while True:
             now = time.monotonic()
             if now - st["polled"] >= 1.0:
                 st["polled"] = now
                 try:
-                    refresh()
+                    refresh(now)
                 except Exception as e:
                     print(f"rex-preview: {e}", file=sys.stderr)
-            if st["resized"] and now - st["resized"] >= 0.15:  # redraw once the resize settles
+            if st["resized"] and now - st["resized"] >= 0.06:
                 st["resized"], st["dirty"] = 0.0, True
             if st["dirty"]:
                 st["dirty"] = False
                 draw()
-            r, _, _ = select.select([fd], [], [], 0.05)
+            now = time.monotonic()
+            wait = max(0.05, 1.0 - (now - st["polled"]))
+            if st["resized"]:
+                wait = min(wait, max(0.01, 0.06 - (now - st["resized"])))
+            r, _, _ = select.select([fd], [], [], wait)
             if not r:
                 continue
-            key = os.read(fd, 16).decode(errors="ignore")
-            if key in ("q", "\x1b"):
+            action = parse_key(os.read(fd, 32).decode(errors="ignore"))
+            if action == "quit":
                 break
-            if key == "o" and st["png"]:
+            if action == "open" and st["png"]:
                 open_target(st["png"])
-            elif key in KEYS and st["items"]:
-                n = max(0, min(len(st["items"]) - 1, st["idx"] + KEYS[key]))
+            elif isinstance(action, int) and st["items"]:
+                n = max(0, min(len(st["items"]) - 1, st["idx"] + action))
                 if n != st["idx"]:
                     st["idx"], st["dirty"] = n, True
     except KeyboardInterrupt:
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        out.write(b"\x1b[?25h\x1b[2J\x1b[H")
-        out.flush()
+        frame([b"\x1b]0;\x07", KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
 
 
 REX_BUNDLED = os.path.expanduser(
@@ -711,15 +1440,29 @@ def rex_json(*argv):
         return {}
 
 
-PANE_LABELS = ("preview", "mermaid")  # "mermaid": panes opened by the old mmd
+PANE_LABELS = ("preview", "mermaid")
+_AGENT_FLAGS = (
+    ("claude", "--claude"),
+    ("codex", "--codex"),
+    ("agy", "--agy"),
+    ("antigravity", "--agy"),
+)
+
+
+def _pane_agent(block, cwd):
+    fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
+    cwd = fg.get("cwd") or cwd
+    name = (fg.get("argv0", "") + " " + fg.get("invoked_path", "")).lower()
+    for token, flag in _AGENT_FLAGS:
+        if token in name:
+            return cwd, [flag]
+    return cwd, []
 
 
 def cmd_pane(args):
-    """Toggle the viewer in a Rex pane to the right of the current one (REX_BLOCK)."""
     block = os.environ.get("REX_BLOCK")
     cwd, flags = os.getcwd(), []
     if block:
-        # Pressing the key again closes the viewer of this window.
         blocks = rex_json("block", "ls", "-s", block, "--json").get("blocks", [])
         mine = next((b for b in blocks if b["block_id"] == block), None)
         if mine and mine.get("label") in PANE_LABELS:
@@ -728,14 +1471,14 @@ def cmd_pane(args):
                  and mine and b.get("window_id") == mine.get("window_id")]
         if open_:
             sys.exit(subprocess.run([rex_bin(), "block", "close", *open_]).returncode)
-        # Follow the agent running in that pane: its folder, and Claude or Codex.
-        fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
-        cwd = fg.get("cwd") or cwd
-        name = (fg.get("argv0", "") + " " + fg.get("invoked_path", "")).lower()
-        if not (args.claude or args.codex or args.session):
-            flags = ["--claude"] if "claude" in name else ["--codex"] if "codex" in name else []
+        if not (args.claude or args.codex or args.agy or args.session):
+            cwd, flags = _pane_agent(block, cwd)
+        else:
+            fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
+            cwd = fg.get("cwd") or cwd
     view = [os.path.abspath(__file__), "view"] + flags + (["--all"] if args.all else []) \
         + (["--claude"] if args.claude else []) + (["--codex"] if args.codex else []) \
+        + (["--agy"] if args.agy else []) \
         + (["--session", args.session] if args.session else [])
     cmd = [rex_bin(), "run", "--split=right", "--ratio", "40", "--focus=false", "--cwd", cwd] \
         + (["-b", block] if block else []) + ["--label", PANE_LABELS[0], "--"] + view
@@ -748,12 +1491,15 @@ def main():
     ap.add_argument("--all", action="store_true", help="every mermaid block in the session, not just the latest answer")
     ap.add_argument("--claude", action="store_true", help="only Claude Code transcripts")
     ap.add_argument("--codex", action="store_true", help="only Codex transcripts")
+    ap.add_argument("--agy", action="store_true", help="only agy (Antigravity) transcripts")
     ap.add_argument("--session", help="transcript .jsonl to read")
     ap.add_argument("--port", type=int, default=0, help="watch mode port (default: random)")
     args = ap.parse_args()
     args.file = None
     if args.target == "update":
         cmd_update()
+    elif args.target == "_worker":
+        cmd_worker()
     elif args.target == "watch":
         cmd_watch(args)
     elif args.target == "pane":
