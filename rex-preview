@@ -407,19 +407,26 @@ _MSG_EXTRACTORS = {
 }
 
 
+def _extract_message(line):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    fn = _MSG_EXTRACTORS.get(d.get("type"))
+    if fn is None:
+        return None
+    role, text, images = fn(d)
+    if role and (text or images):
+        return role, text, images
+    return None
+
+
 def session_messages(path):
     with open(path, errors="replace") as f:
         for line in f:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            fn = _MSG_EXTRACTORS.get(d.get("type"))
-            if fn is None:
-                continue
-            role, text, images = fn(d)
-            if role and (text or images):
-                yield role, text, images
+            msg = _extract_message(line)
+            if msg is not None:
+                yield msg
 
 
 def assistant_texts(path):
@@ -754,7 +761,7 @@ class MermaidWorker:
         self.count = 0
         self.last_used = 0.0
 
-    def _ensure(self):
+    def ensure(self):
         if self.proc is not None and (self.proc.poll() is not None or self.count >= self.MAX_RENDERS):
             self.close()
         if self.proc is not None:
@@ -781,7 +788,7 @@ class MermaidWorker:
             return False
 
     def render(self, src, png):
-        if sys.platform != "darwin" or not self._ensure():
+        if sys.platform != "darwin" or not self.ensure():
             return "unavailable", None
         os.makedirs(os.path.dirname(png), exist_ok=True)
         try:
@@ -849,7 +856,35 @@ def png_path(src, cache_dir):
 
 
 WORKER_SOCK = os.path.join(OUT_DIR, "worker.sock")
+WORKER_LOCK = os.path.join(OUT_DIR, "worker.lock")
 WORKER_IDLE_SEC = 300.0
+
+
+def _worker_lock_held():
+    import fcntl
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(WORKER_LOCK, "a+") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                return False
+            except OSError:
+                return True
+    except OSError:
+        return False
+
+
+def _spawn_worker_daemon():
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_worker"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
 
 
 def _daemon_request(payload, timeout=25.0):
@@ -868,38 +903,55 @@ def _daemon_request(payload, timeout=25.0):
 
 
 def _stop_worker_daemon():
+    import signal
     try:
         _daemon_request(b'{"cmd":"stop"}\n', timeout=1.0)
+        return
     except OSError:
+        pass
+    if not _worker_lock_held():
+        return
+    try:
+        with open(WORKER_LOCK) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
         pass
 
 
 def cmd_worker():
-    import select, signal, socket
+    import fcntl, select, signal, socket
     os.makedirs(OUT_DIR, exist_ok=True)
+    lock_file = open(WORKER_LOCK, "a+")
     try:
-        _daemon_request(b'{"cmd":"ping"}\n', timeout=0.2)
-        return
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock_file.close()
+        return
+    lock_file.seek(0)
+    lock_file.truncate()
+    lock_file.write(f"{os.getpid()}\n")
+    lock_file.flush()
+
+    worker = MermaidWorker()
+    srv = None
+    stop = [False]
+    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
+    signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
+    try:
         try:
             os.remove(WORKER_SOCK)
         except OSError:
             pass
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
+        if sys.platform == "darwin" and os.path.exists(MERMAID_JS):
+            worker.ensure()
+        if stop[0]:
+            return
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(WORKER_SOCK)
         os.chmod(WORKER_SOCK, 0o600)
         srv.listen(8)
-    except OSError:
-        srv.close()
-        return
-
-    worker = MermaidWorker()
-    stop = [False]
-    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
-    signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
-    last_req = time.monotonic()
-    try:
+        last_req = time.monotonic()
         while not stop[0]:
             now = time.monotonic()
             worker.maybe_idle_close(now)
@@ -944,11 +996,19 @@ def cmd_worker():
                     conn.sendall(b"FAIL\n")
     finally:
         worker.close()
-        srv.close()
-        try:
-            os.remove(WORKER_SOCK)
-        except OSError:
-            pass
+        if srv is not None:
+            srv.close()
+            try:
+                os.remove(WORKER_SOCK)
+            except OSError:
+                pass
+        lock_file.close()
+
+
+def warm_worker_daemon():
+    if sys.platform != "darwin" or not os.path.exists(MERMAID_JS) or _worker_lock_held():
+        return
+    _spawn_worker_daemon()
 
 
 def render_via_daemon(src, png):
@@ -967,18 +1027,27 @@ def render_via_daemon(src, png):
         except OSError:
             if attempt > 0:
                 return "unavailable", None
-            try:
-                os.remove(WORKER_SOCK)
-            except OSError:
-                pass
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "_worker"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not os.path.exists(WORKER_SOCK):
-                time.sleep(0.02)
+            spawned = False
+            if not _worker_lock_held():
+                try:
+                    os.remove(WORKER_SOCK)
+                except OSError:
+                    pass
+                if not _spawn_worker_daemon():
+                    return "unavailable", None
+                spawned = True
+            deadline = time.monotonic() + 8.0
+            spawn_grace = time.monotonic() + (1.0 if spawned else 0.0)
+            while time.monotonic() < deadline:
+                try:
+                    if _daemon_request(b'{"cmd":"ping"}\n', timeout=0.2) == "OK":
+                        break
+                except OSError:
+                    if _worker_lock_held():
+                        spawn_grace = 0.0
+                    elif time.monotonic() >= spawn_grace:
+                        break
+                    time.sleep(0.02)
     return "unavailable", None
 
 
@@ -1090,27 +1159,112 @@ def _resolve_image_ref(ref, cwd):
     return path if os.path.isfile(path) else None
 
 
-def session_items(path):
-    cwd = session_cwd(path)
-    groups = []
-    for role, text, inline in session_messages(path):
-        refs = []
-        if role == "assistant":
-            refs += [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
-        refs += [(at, "image", p) for at, p in find_images(text, cwd)]
-        offset = len(text)
-        for kind, val in inline:
-            if kind == "b64image":
-                refs.append((offset, "b64image", val))
-            elif kind == "image_ref":
-                resolved = _resolve_image_ref(val, cwd)
-                if resolved:
-                    refs.append((offset, "image", resolved))
-            offset += 1
-        if refs:
-            groups.append((role, [(kind, value) for _, kind, value in sorted(refs)]))
+_SESSION_ITEMS_CACHE = {}
+
+
+def _extract_raw_refs(role, text, inline):
+    mermaids = [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)] if role == "assistant" else []
+    img_candidates = []
+    seen = set()
+    for rx in IMAGE_REFS:
+        for m in rx.finditer(text):
+            raw = m.group(1)
+            if raw not in seen:
+                seen.add(raw)
+                img_candidates.append((m.start(1), raw))
+    offset = len(text)
+    b64s, inline_refs = [], []
+    for kind, val in inline:
+        if kind == "b64image":
+            b64s.append((offset, "b64image", val))
+        elif kind == "image_ref":
+            inline_refs.append((offset, val))
+        offset += 1
+    if not (mermaids or img_candidates or b64s or inline_refs):
+        return None
+    return role, mermaids, img_candidates, b64s, inline_refs
+
+
+def _resolve_raw_group(raw_group, cwd):
+    role, mermaids, img_candidates, b64s, inline_refs = raw_group
+    refs = list(mermaids) + list(b64s)
+    seen_paths = set()
+    for at, raw in img_candidates:
+        resolved = _resolve_image_ref(raw, cwd)
+        if resolved and resolved not in seen_paths:
+            seen_paths.add(resolved)
+            refs.append((at, "image", resolved))
+    for at, val in inline_refs:
+        resolved = _resolve_image_ref(val, cwd)
+        if resolved:
+            refs.append((at, "image", resolved))
+    if not refs:
+        return None
+    return role, [(kind, value) for _, kind, value in sorted(refs)]
+
+
+def _append_raw_group(line, target):
+    msg = _extract_message(line)
+    if msg is None:
+        return False
+    raw_group = _extract_raw_refs(*msg)
+    if raw_group is None:
+        return False
+    target.append(raw_group)
+    return True
+
+
+def _build_session_items(groups):
     return [SessionItem(role, a, len(groups), i, len(g), kind, value)
             for a, (role, g) in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
+
+
+def session_items(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        _SESSION_ITEMS_CACHE.pop(path, None)
+        return []
+    is_agy = (os.path.sep + ".system_generated" + os.path.sep) in path
+    entry = _SESSION_ITEMS_CACHE.get(path)
+    if entry is None or entry["ino"] != st.st_ino or st.st_size < entry["offset"]:
+        cwd = session_cwd(path)
+        entry = {"ino": st.st_ino, "offset": 0, "lines": 0, "cwd": cwd, "cwd_checked": cwd is not None,
+                 "raw_groups": [], "groups": None, "items": []}
+        _cache_set(_SESSION_ITEMS_CACHE, path, entry)
+    elif is_agy or (entry["cwd"] is None and not entry["cwd_checked"]):
+        entry["cwd"] = session_cwd(path)
+        if entry["cwd"] is not None or entry["lines"] >= 200:
+            entry["cwd_checked"] = True
+
+    cwd = entry["cwd"]
+    raw_groups = entry["raw_groups"]
+    extra_raw = []
+    if st.st_size > entry["offset"]:
+        with open(path, "rb") as f:
+            f.seek(entry["offset"])
+            tail = b""
+            for raw_line in f:
+                if raw_line.endswith(b"\n"):
+                    entry["offset"] += len(raw_line)
+                    entry["lines"] += 1
+                    _append_raw_group(raw_line.decode("utf-8", errors="replace"), raw_groups)
+                else:
+                    tail = raw_line
+        if not is_agy and entry["cwd"] is None and entry["lines"] >= 200:
+            entry["cwd_checked"] = True
+        if tail:
+            _append_raw_group(tail.decode("utf-8", errors="replace"), extra_raw)
+
+    groups = [g for g in (_resolve_raw_group(rg, cwd) for rg in raw_groups) if g is not None]
+    if groups != entry["groups"]:
+        entry["groups"] = groups
+        entry["items"] = _build_session_items(groups)
+    if extra_raw:
+        extra_groups = [g for g in (_resolve_raw_group(rg, cwd) for rg in extra_raw) if g is not None]
+        if extra_groups:
+            return _build_session_items(groups + extra_groups)
+    return entry["items"]
 
 
 MAX_IMAGE_PX = 2400
@@ -1388,7 +1542,7 @@ def cmd_view(args):
         st["key"] = key
         items = session_items(sess)
         old = st["items"]
-        if sess != st["sess"] or [(x.kind, x.value) for x in items] != [(x.kind, x.value) for x in old]:
+        if sess != st["sess"] or (items is not old and [(x.kind, x.value) for x in items] != [(x.kind, x.value) for x in old]):
             new_answer = sess != st["sess"] or (items and (not old or items[-1].answers != old[-1].answers))
             st["sess"], st["items"] = sess, items
             if new_answer and items:
@@ -1401,6 +1555,7 @@ def cmd_view(args):
     tty.setcbreak(fd)
     out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
     out.flush()
+    warm_worker_daemon()
     # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
     settle_until = time.monotonic() + 0.06
     while time.monotonic() < settle_until:
