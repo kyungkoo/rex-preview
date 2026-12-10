@@ -1,63 +1,65 @@
 # rex-preview
 
-Claude Code나 Codex 답변에 나온 mermaid 다이어그램과 이미지 파일을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
+**English** | [한국어](README.ko.md)
+
+An unofficial tool that shows the mermaid diagrams and image files in Claude Code or Codex answers as pictures, in a pane beside them in [Rex](https://www.superlogical.com/rex).
 
 ```mermaid
 graph LR
-  A["Claude / Codex 대화 기록"] -->|1초마다 감시| M["rex-preview view"]
+  A["Claude / Codex transcript"] -->|polled every second| M["rex-preview view"]
   M -->|macOS WebKit| P[PNG]
-  P -->|kitty 그래픽| R["Rex 우측 패널"]
+  P -->|kitty graphics| R["Rex pane on the right"]
 ```
 
-## 요구 사항
+## Requirements
 
-- macOS와 Rex for Mac
-- `python3` (없으면 `xcode-select --install`)
+- macOS and Rex for Mac
+- `python3` (if missing: `xcode-select --install`)
 
-브라우저나 Node는 필요 없습니다. 렌더링은 macOS에 기본으로 있는 WebKit으로 하고, mermaid.js는 설치할 때 한 번 내려받습니다.
+No browser or Node is needed. Rendering uses the WebKit that ships with macOS, and mermaid.js is downloaded once at install time.
 
-## 설치
+## Install
 
 ```sh
 git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 ./install.sh
 ```
 
-| 설치되는 것 | 위치 |
+| What | Where |
 |---|---|
-| 프로그램과 mermaid.js | `~/.local/share/rex-preview/` |
-| 실행 명령 (링크) | `~/.local/bin/rex-preview` |
-| `⌥⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
-| 액션 불러오기 | `~/.config/rex/init.lua`에 `require("rex-preview")` 한 줄 |
+| Program and mermaid.js | `~/.local/share/rex-preview/` |
+| Command (link) | `~/.local/bin/rex-preview` |
+| `⌥⌘M` key binding (Rex action) | `~/.config/rex/rex-preview.lua` |
+| Loading the action | one `require("rex-preview")` line in `~/.config/rex/init.lua` |
 
-여러 번 실행해도 되고, 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
+Running it again is safe, and it cleans up installs of earlier versions (`mmd`, or a block pasted into `init.lua`). To remove everything, run `./install.sh --uninstall`.
 
-## 사용법
+## Usage
 
-Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
+In a Rex pane running Claude Code or Codex, press `⌥⌘M` to open the preview pane on the right; press it again to close it. The preview follows the agent and working folder of that pane to pick the conversation. It shows one picture at a time, fitted to the pane and centred, and jumps to the first picture of each new answer that has one.
 
-| 보여 주는 것 | 조건 |
+| What it shows | When |
 |---|---|
-| mermaid 다이어그램 | 답변의 ```` ```mermaid ```` 블록 |
-| 이미지 파일 (PNG, JPG, GIF, WebP, HEIC, TIFF, BMP, SVG) | 답변에 나온 경로(마크다운 링크, 백틱, 일반 경로)가 실제로 있는 파일일 때. 상대 경로는 대화의 작업 폴더 기준 |
+| mermaid diagrams | ```` ```mermaid ```` blocks in an answer |
+| Image files (PNG, JPG, GIF, WebP, HEIC, TIFF, BMP, SVG) | when a path in the answer (markdown link, backticks, or a bare path) is an existing file; relative paths are resolved against the conversation's folder |
 
-큰 이미지는 2400px로 줄여 보여 주고, `o`를 누르면 원본 파일이 열립니다.
+Large images are scaled down to 2400 px, and `o` opens the original file.
 
-| 미리보기 키 | 동작 |
+| Preview key | Action |
 |---|---|
-| `←` `→` (또는 `h` `l`) | 이전·다음 그림 (답변을 넘어 이어짐) |
-| `o` | 지금 보는 그림을 기본 앱으로 열기 |
-| `q` | 패널 닫기 |
+| `←` `→` (or `h` `l`) | previous / next picture, across answers |
+| `o` | open the current picture in its default app |
+| `q` | close the pane |
 
-| 명령 | 동작 |
+| Command | Action |
 |---|---|
-| `rex-preview update` | mermaid.js를 최신 버전으로 업데이트 |
-| `rex-preview` | 최근 답변의 다이어그램을 브라우저로 열기 |
-| `rex-preview watch` | 브라우저 실시간 보기 |
-| `rex-preview notes.md` | 마크다운 파일의 mermaid 렌더링 |
+| `rex-preview update` | update mermaid.js to the latest release |
+| `rex-preview` | open the latest answer's diagrams in a browser |
+| `rex-preview watch` | live browser view |
+| `rex-preview notes.md` | render the mermaid blocks of a markdown file |
 
-렌더링한 다이어그램은 `$TMPDIR/rex-preview/png/`, 변환한 이미지는 `$TMPDIR/rex-preview/img/`에 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
+Rendered diagrams are cached in `$TMPDIR/rex-preview/png/` and converted images in `$TMPDIR/rex-preview/img/`, named by a hash of their content; macOS removes them with its other old temporary files.
 
-## 플랫폼
+## Platforms
 
-렌더링과 이미지 변환은 각 플랫폼에 기본으로 있는 도구를 씁니다. 지금은 macOS(WebKit, `sips`)만 지원하며, Windows(WebView2)와 Linux(WebKitGTK)는 같은 구조로 추가할 예정입니다.
+Rendering and image conversion use the tools that come with each platform. Only macOS (WebKit, `sips`) is supported for now; Windows and Linux support is under review.

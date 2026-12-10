@@ -1,0 +1,65 @@
+# rex-preview
+
+[English](README.md) | **한국어**
+
+Claude Code나 Codex 답변에 나온 mermaid 다이어그램과 이미지 파일을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
+
+```mermaid
+graph LR
+  A["Claude / Codex 대화 기록"] -->|1초마다 감시| M["rex-preview view"]
+  M -->|macOS WebKit| P[PNG]
+  P -->|kitty 그래픽| R["Rex 우측 패널"]
+```
+
+## 요구 사항
+
+- macOS와 Rex for Mac
+- `python3` (없으면 `xcode-select --install`)
+
+브라우저나 Node는 필요 없습니다. 렌더링은 macOS에 기본으로 있는 WebKit으로 하고, mermaid.js는 설치할 때 한 번 내려받습니다.
+
+## 설치
+
+```sh
+git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
+./install.sh
+```
+
+| 설치되는 것 | 위치 |
+|---|---|
+| 프로그램과 mermaid.js | `~/.local/share/rex-preview/` |
+| 실행 명령 (링크) | `~/.local/bin/rex-preview` |
+| `⌥⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
+| 액션 불러오기 | `~/.config/rex/init.lua`에 `require("rex-preview")` 한 줄 |
+
+여러 번 실행해도 되고, 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
+
+## 사용법
+
+Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
+
+| 보여 주는 것 | 조건 |
+|---|---|
+| mermaid 다이어그램 | 답변의 ```` ```mermaid ```` 블록 |
+| 이미지 파일 (PNG, JPG, GIF, WebP, HEIC, TIFF, BMP, SVG) | 답변에 나온 경로(마크다운 링크, 백틱, 일반 경로)가 실제로 있는 파일일 때. 상대 경로는 대화의 작업 폴더 기준 |
+
+큰 이미지는 2400px로 줄여 보여 주고, `o`를 누르면 원본 파일이 열립니다.
+
+| 미리보기 키 | 동작 |
+|---|---|
+| `←` `→` (또는 `h` `l`) | 이전·다음 그림 (답변을 넘어 이어짐) |
+| `o` | 지금 보는 그림을 기본 앱으로 열기 |
+| `q` | 패널 닫기 |
+
+| 명령 | 동작 |
+|---|---|
+| `rex-preview update` | mermaid.js를 최신 버전으로 업데이트 |
+| `rex-preview` | 최근 답변의 다이어그램을 브라우저로 열기 |
+| `rex-preview watch` | 브라우저 실시간 보기 |
+| `rex-preview notes.md` | 마크다운 파일의 mermaid 렌더링 |
+
+렌더링한 다이어그램은 `$TMPDIR/rex-preview/png/`, 변환한 이미지는 `$TMPDIR/rex-preview/img/`에 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
+
+## 플랫폼
+
+렌더링과 이미지 변환은 각 플랫폼에 기본으로 있는 도구를 씁니다. 지금은 macOS(WebKit, `sips`)만 지원하며, Windows와 Linux 지원은 검토 중입니다.
