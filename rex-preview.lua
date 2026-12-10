@@ -71,13 +71,20 @@ rex.action{
 
     local cwd, home, flag = detect_agent(api, sid, bid)
 
+    local env_home = os and os.getenv and os.getenv("HOME")
+    local local_home = (env_home and env_home ~= "") and env_home or home
+
     local argv
     if not ctx.server then
-      argv = { "/usr/bin/env", "python3", "@APP@/@NAME@", "view" }
+      if local_home then
+        argv = { "/usr/bin/env", "python3", local_home .. "/.local/bin/rex-preview", "view" }
+      else
+        argv = { "/usr/bin/env", "rex-preview", "view" }
+      end
     elseif home then
-      argv = { "/usr/bin/env", "python3", home .. "/.local/bin/@NAME@", "view" }
+      argv = { "/usr/bin/env", "python3", home .. "/.local/bin/rex-preview", "view" }
     else
-      argv = { "/usr/bin/env", "@NAME@", "view" }
+      argv = { "/usr/bin/env", "rex-preview", "view" }
     end
     if flag then argv[#argv + 1] = flag end
 
