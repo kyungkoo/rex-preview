@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install rex-preview and bind Option+Cmd+M in Rex to toggle the preview pane.
+# Install rex-preview and bind Shift+Cmd+M in Rex to toggle the preview pane.
 #   ./install.sh            install (or update) on this Mac
 #   ./install.sh --uninstall
 set -euo pipefail
@@ -55,7 +55,7 @@ ln -sf "$APP/$NAME" "$BIN/$NAME"
 echo "Installed $APP/$NAME (command: $BIN/$NAME)"
 
 cat > "$LUA" <<EOF
--- rex-preview: Option+Cmd+M toggles the preview pane beside the focused pane.
+-- rex-preview: Shift+Cmd+M toggles the preview pane beside the focused pane.
 -- Written by rex-preview's install.sh; loaded from init.lua with $REQUIRE.
 rex.action{
   name     = "rex_preview_pane",
@@ -78,7 +78,7 @@ rex.action{
   end,
 }
 
-rex.bind("alt+cmd+m", "rex_preview_pane")
+rex.bind("shift+cmd+m", "rex_preview_pane")
 EOF
 touch "$CONF"
 grep -qxF "$REQUIRE" "$CONF" || printf '%s\n' "$REQUIRE" >> "$CONF"

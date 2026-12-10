@@ -29,14 +29,14 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 |---|---|
 | 프로그램과 mermaid.js | `~/.local/share/rex-preview/` |
 | 실행 명령 (링크) | `~/.local/bin/rex-preview` |
-| `⌥⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
+| `⇧⌘M` 단축키 (Rex 액션) | `~/.config/rex/rex-preview.lua` |
 | 액션 불러오기 | `~/.config/rex/init.lua`에 `require("rex-preview")` 한 줄 |
 
 여러 번 실행해도 되고, 이전 버전(`mmd`, `init.lua`에 넣던 블록)으로 설치한 것은 자동으로 정리합니다. 제거할 때는 `./install.sh --uninstall`을 실행합니다.
 
 ## 사용법
 
-Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
+Claude Code나 Codex가 실행 중인 Rex 패널에서 `⇧⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
 
 | 보여 주는 것 | 조건 |
 |---|---|

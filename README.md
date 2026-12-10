@@ -29,14 +29,14 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 |---|---|
 | Program and mermaid.js | `~/.local/share/rex-preview/` |
 | Command (link) | `~/.local/bin/rex-preview` |
-| `⌥⌘M` key binding (Rex action) | `~/.config/rex/rex-preview.lua` |
+| `⇧⌘M` key binding (Rex action) | `~/.config/rex/rex-preview.lua` |
 | Loading the action | one `require("rex-preview")` line in `~/.config/rex/init.lua` |
 
 Running it again is safe, and it cleans up installs of earlier versions (`mmd`, or a block pasted into `init.lua`). To remove everything, run `./install.sh --uninstall`.
 
 ## Usage
 
-In a Rex pane running Claude Code or Codex, press `⌥⌘M` to open the preview pane on the right; press it again to close it. The preview follows the agent and working folder of that pane to pick the conversation. It shows one picture at a time, fitted to the pane and centred, and jumps to the first picture of each new answer that has one.
+In a Rex pane running Claude Code or Codex, press `⇧⌘M` to open the preview pane on the right; press it again to close it. The preview follows the agent and working folder of that pane to pick the conversation. It shows one picture at a time, fitted to the pane and centred, and jumps to the first picture of each new answer that has one.
 
 | What it shows | When |
 |---|---|
