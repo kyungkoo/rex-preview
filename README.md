@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" alt="Rex Preview" width="160" />
+  <img src="assets/icon.png" alt="Rex Preview" width="160" />
 </p>
 
 # Rex Preview
@@ -14,6 +14,8 @@ graph LR
   M -->|macOS WebKit| P[PNG]
   P -->|kitty graphics| R["Rex pane on the right"]
 ```
+
+![rex-preview in Rex](assets/preview.png)
 
 ## Requirements
 
