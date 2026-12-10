@@ -61,18 +61,19 @@ local AGENT_FLAGS = {
   { "antigravity", "--agy" },
 }
 
-local function detect_agent(api, sid, bid)
-  local cwd = os.getenv("HOME") or "/"
-  if not bid then return cwd, nil end
+local function detect_agent(api, sid, bid, is_remote)
+  local fallback_home = not is_remote and os.getenv("HOME") or nil
+  if not bid then return fallback_home, fallback_home, nil end
   local ok, proc = pcall(api.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
+  local home = (ok and proc and proc.home and proc.home ~= "") and proc.home or fallback_home
   local fg = ok and proc and proc.foreground
-  if not fg then return cwd, nil end
-  if fg.cwd and fg.cwd ~= "" then cwd = fg.cwd end
+  if not fg then return home, home, nil end
+  local cwd = (fg.cwd and fg.cwd ~= "") and fg.cwd or home
   local name = ((fg.argv0 or "") .. " " .. (fg.invoked_path or "")):lower()
   for _, pair in ipairs(AGENT_FLAGS) do
-    if name:find(pair[1], 1, true) then return cwd, pair[2] end
+    if name:find(pair[1], 1, true) then return cwd, home, pair[2] end
   end
-  return cwd, nil
+  return cwd, home, nil
 end
 
 rex.action{
@@ -123,9 +124,17 @@ rex.action{
       if closed then return end
     end
 
-    local cwd, flag = detect_agent(api, sid, bid)
+    local is_remote = ctx.server ~= nil
+    local cwd, home, flag = detect_agent(api, sid, bid, is_remote)
 
-    local argv = { "/usr/bin/env", "python3", "$APP/$NAME", "view" }
+    local argv
+    if not is_remote then
+      argv = { "/usr/bin/env", "python3", "$APP/$NAME", "view" }
+    elseif home then
+      argv = { "/usr/bin/env", "python3", home .. "/.local/bin/$NAME", "view" }
+    else
+      argv = { "/usr/bin/env", "$NAME", "view" }
+    end
     if flag then argv[#argv + 1] = flag end
 
     api.session.new_split({
