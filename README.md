@@ -1,6 +1,6 @@
 # rex-preview
 
-Claude Code나 Codex 답변에 나온 mermaid 다이어그램을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
+Claude Code나 Codex 답변에 나온 mermaid 다이어그램과 이미지 파일을 [Rex](https://www.superlogical.com/rex) 오른쪽 패널에 그림으로 보여 주는 비공식 도구입니다.
 
 ```mermaid
 graph LR
@@ -35,6 +35,13 @@ git clone https://github.com/kyungkoo/rex-preview.git && cd rex-preview
 
 Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 오른쪽에 미리보기 패널이 열리고, 다시 누르면 닫힙니다. 미리보기는 그 패널의 에이전트와 작업 폴더를 보고 대화를 고릅니다. 그림은 패널 크기에 맞춰 하나씩 가운데에 그리고, 새 답변에 그림이 나오면 그 답변의 첫 그림으로 자동 이동합니다.
 
+| 보여 주는 것 | 조건 |
+|---|---|
+| mermaid 다이어그램 | 답변의 ```` ```mermaid ```` 블록 |
+| 이미지 파일 (PNG, JPG, GIF, WebP, HEIC, TIFF, BMP, SVG) | 답변에 나온 경로(마크다운 링크, 백틱, 일반 경로)가 실제로 있는 파일일 때. 상대 경로는 대화의 작업 폴더 기준 |
+
+큰 이미지는 2400px로 줄여 보여 주고, `o`를 누르면 원본 파일이 열립니다.
+
 | 미리보기 키 | 동작 |
 |---|---|
 | `←` `→` (또는 `h` `l`) | 이전·다음 그림 (답변을 넘어 이어짐) |
@@ -48,8 +55,8 @@ Claude Code나 Codex가 실행 중인 Rex 패널에서 `⌥⌘M`을 누르면 �
 | `rex-preview watch` | 브라우저 실시간 보기 |
 | `rex-preview notes.md` | 마크다운 파일의 mermaid 렌더링 |
 
-렌더링한 PNG는 `$TMPDIR/rex-preview/png/`에 내용 해시 이름으로 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
+렌더링한 다이어그램은 `$TMPDIR/rex-preview/png/`, 변환한 이미지는 `$TMPDIR/rex-preview/img/`에 캐시되며, macOS가 오래된 임시 파일을 정리할 때 함께 지워집니다.
 
 ## 플랫폼
 
-렌더링은 각 플랫폼에 기본으로 있는 웹 엔진을 씁니다. 지금은 macOS(WebKit)만 지원하며, Windows(WebView2)와 Linux(WebKitGTK)는 같은 구조로 추가할 예정입니다.
+렌더링과 이미지 변환은 각 플랫폼에 기본으로 있는 도구를 씁니다. 지금은 macOS(WebKit, `sips`)만 지원하며, Windows(WebView2)와 Linux(WebKitGTK)는 같은 구조로 추가할 예정입니다.

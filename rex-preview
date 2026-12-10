@@ -99,6 +99,20 @@ def codex_cwd(path):
     return None
 
 
+def session_cwd(path):
+    """The folder the agent worked in, for resolving relative image paths."""
+    try:
+        with open(path, errors="replace") as f:
+            for _, line in zip(range(200), f):
+                d = json.loads(line)
+                cwd = d.get("cwd") or (d.get("payload") or {}).get("cwd")
+                if cwd:
+                    return cwd
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def pick_session(args):
     if args.session:
         return args.session
@@ -443,12 +457,136 @@ def kitty_image(path, cols, rows):
     return b"".join(out)
 
 
+IMAGE_EXT = r"(?:png|jpe?g|gif|webp|heic|tiff?|bmp|svg)"
+IMAGE_REFS = [
+    re.compile(r"!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)"),               # ![alt](path), [name](path)
+    re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),          # `path with spaces.png`
+    re.compile(r"(?<![\w/`(\[])((?:~|\.{1,2})?/[^\s`'\"()<>\[\]]+?\." + IMAGE_EXT + r")(?![\w])", re.I),
+]
+
+
+def find_images(text, cwd):
+    """Existing image files the text refers to, as (offset, absolute path)."""
+    found, seen = [], set()
+    for rx in IMAGE_REFS:
+        for m in rx.finditer(text):
+            ref = m.group(1).strip().strip("'\"")
+            if ref.startswith("file://"):
+                from urllib.parse import unquote
+                ref = unquote(ref[7:])
+            if not re.search(r"\." + IMAGE_EXT + r"$", ref, re.I) or "://" in ref:
+                continue
+            path = os.path.expanduser(ref)
+            if not os.path.isabs(path):
+                if not cwd:
+                    continue
+                path = os.path.join(cwd, path)
+            path = os.path.normpath(path)
+            if path not in seen and os.path.isfile(path):
+                seen.add(path)
+                found.append((m.start(1), path))
+    return found
+
+
 def session_items(path):
-    """Every diagram in the session as (answer no., answers, no. in answer, in answer, source)."""
-    groups = [[b for _, b in FENCE.findall(t)] for t in assistant_texts(path)]
-    groups = [g for g in groups if g]
-    return [(a, len(groups), i, len(g), src)
-            for a, g in enumerate(groups, 1) for i, src in enumerate(g, 1)]
+    """Every diagram and image in the session, in order, as
+    (answer no., answers, no. in answer, in answer, kind, value)."""
+    cwd = session_cwd(path)
+    groups = []
+    for text in assistant_texts(path):
+        refs = [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
+        refs += [(at, "image", p) for at, p in find_images(text, cwd)]
+        if refs:
+            groups.append([(kind, value) for _, kind, value in sorted(refs)])
+    return [(a, len(groups), i, len(g), kind, value)
+            for a, g in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
+
+
+# ---------------------------------------------------------------- images
+MAX_IMAGE_PX = 2400  # larger pictures are scaled down before they go to the terminal
+SVG_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:#fff"><img id="d" src="{src}" style="display:block">
+<script>
+const img = document.getElementById("d");
+img.onload = () => {{
+  let w = img.naturalWidth || 800, h = img.naturalHeight || 600;
+  img.width = w; img.height = h;
+  document.title = "SIZE:" + w + "x" + h;
+}};
+img.onerror = () => {{ document.title = "ERR:cannot load the SVG"; }};
+</script></body></html>"""
+
+
+def image_size(path):
+    r = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path], capture_output=True, text=True)
+    nums = re.findall(r"pixel(?:Width|Height): (\d+)", r.stdout)
+    return tuple(map(int, nums)) if len(nums) == 2 else (0, 0)
+
+
+def convert_sips(src, dest):
+    """macOS: any picture sips reads -> PNG, at most MAX_IMAGE_PX a side."""
+    w, h = image_size(src)
+    cmd = ["sips", "-s", "format", "png"]
+    if max(w, h) > MAX_IMAGE_PX:
+        cmd += ["-Z", str(MAX_IMAGE_PX)]
+    r = subprocess.run(cmd + [src, "--out", dest], capture_output=True, text=True)
+    return None if r.returncode == 0 and os.path.exists(dest) else (r.stderr.strip() or "cannot convert the image")
+
+
+IMAGE_CONVERTERS = {"darwin": convert_sips}  # one per platform, like RENDERERS
+
+
+def image_png_path(path):
+    import hashlib
+    st = os.stat(path)
+    h = hashlib.sha1(f"{path}\n{st.st_mtime_ns}\n{st.st_size}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
+    return os.path.join(OUT_DIR, "img", h + ".png")
+
+
+def image_png(path):
+    """A PNG the terminal can show for this picture: the file itself when it is a
+    small enough PNG, else a converted copy (cached)."""
+    try:
+        with open(path, "rb") as f:
+            is_png = f.read(8) == b"\x89PNG\r\n\x1a\n"
+    except OSError as e:
+        return None, str(e)
+    if is_png and max(png_size(path)) <= MAX_IMAGE_PX:
+        return path, None
+    dest = image_png_path(path)
+    if os.path.exists(dest):
+        return dest, None
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if path.lower().endswith(".svg"):
+        import shutil
+        copy = dest[:-4] + ".svg"
+        shutil.copy(path, copy)
+        page = dest[:-4] + ".html"
+        with open(page, "w") as f:
+            f.write(SVG_HTML.format(src=html.escape(os.path.basename(copy))))
+        err = render_page(page, dest)
+    else:
+        fn = IMAGE_CONVERTERS.get(sys.platform)
+        err = fn(path, dest) if fn else f"images are not supported on {sys.platform} yet"
+    return (dest, None) if err is None else (None, err)
+
+
+def item_png(kind, value, cached_only=False):
+    """(png, error) for a preview item; with cached_only, (None, None) if it needs work."""
+    if kind == "mermaid":
+        png = png_path(value)
+        if os.path.exists(png):
+            return png, None
+        return (None, None) if cached_only else render_png(value)
+    try:
+        if cached_only and not os.path.exists(image_png_path(value)):
+            with open(value, "rb") as f:
+                ready = f.read(8) == b"\x89PNG\r\n\x1a\n" and max(png_size(value)) <= MAX_IMAGE_PX
+            if not ready:
+                return None, None
+    except OSError as e:
+        return None, str(e)
+    return image_png(value)
 
 
 KEYS = {"\x1b[D": -1, "\x1bOD": -1, "h": -1, "k": -1, "\x1b[A": -1,
@@ -477,22 +615,26 @@ def cmd_view(args):
         if not items:
             name = os.path.basename(st["sess"] or "")
             frame(base + [at(1, 1, f"\x1b[1mpreview\x1b[0m \x1b[2m{name}\x1b[0m".encode()),
-                          at(rows // 2, max(1, (cols - 26) // 2), b"\x1b[2mNo mermaid blocks yet...\x1b[0m")])
+                          at(rows // 2, max(1, (cols - 33) // 2), b"\x1b[2mNo diagrams or images yet...\x1b[0m")])
             return
-        a, na, i, ni, src = items[idx]
+        a, na, i, ni, kind, value = items[idx]
+        label = "mermaid" if kind == "mermaid" else os.path.basename(value)
+        head = f"\x1b[1mpreview\x1b[0m  answer {a}/{na} · {i}/{ni}  \x1b[2m{label}\x1b[0m"
         hint = "← → move · o open · q close"
-        base += [at(1, 1, f"\x1b[1mpreview\x1b[0m  answer {a}/{na} · diagram {i}/{ni}".encode()),
-                 at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
-        png = png_path(src)
-        if not os.path.exists(png):
+        base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
+        png, err = item_png(kind, value, cached_only=True)
+        if png is None and err is None:
             frame(base + [at(rows // 2, max(1, (cols - 12) // 2), b"\x1b[2mrendering...\x1b[0m")])
-            png, err = render_png(src)
-            if err:
-                body = [at(3, 1, f"\x1b[31mrender error: {err}\x1b[0m".encode())]
-                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(src.splitlines()[:rows - 6])]
-                frame(base + body)
-                return
-        st["png"] = png
+            png, err = item_png(kind, value)
+        if err:
+            body = [at(3, 1, f"\x1b[31mcannot show it: {err}\x1b[0m".encode())]
+            if kind == "mermaid":
+                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(value.splitlines()[:rows - 6])]
+            else:
+                body += [at(5, 1, value.encode())]
+            frame(base + body)
+            return
+        st["png"] = value if kind == "image" else png
         avail_r = rows - 3
         c, r = fit(png, cols - 2, avail_r, ratio, cell_px)
         top, left = 3 + (avail_r - r) // 2, 1 + (cols - c) // 2
@@ -506,10 +648,10 @@ def cmd_view(args):
         st["key"] = key
         items = session_items(sess)
         old = st["items"]
-        if sess != st["sess"] or [x[4] for x in items] != [x[4] for x in old]:
+        if sess != st["sess"] or [x[4:] for x in items] != [x[4:] for x in old]:
             new_answer = sess != st["sess"] or (items and (not old or items[-1][1] != old[-1][1]))
             st["sess"], st["items"] = sess, items
-            if new_answer and items:  # a new answer with diagrams: jump to its first one
+            if new_answer and items:  # a new answer with something to show: jump to its first item
                 st["idx"] = next(n for n, x in enumerate(items) if x[0] == items[-1][0])
             st["idx"] = min(st["idx"], max(0, len(items) - 1))
             st["dirty"] = True
