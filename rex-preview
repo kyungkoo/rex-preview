@@ -319,44 +319,93 @@ def pick_session(args, allow_fallback=True):
     return _pick_newest(fallback)
 
 
-def _claude_text(d):
-    if d.get("isSidechain"):
-        return ""
+def _claude_msg(d):
+    if d.get("isSidechain") or d.get("isMeta"):
+        return None, "", []
+    role = d.get("type")
     parts = d.get("message", {}).get("content", [])
-    return "\n".join(c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") == "text")
+    if isinstance(parts, str):
+        return role, parts, []
+    if not isinstance(parts, list):
+        return None, "", []
+    texts, images = [], []
+    for c in parts:
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t == "text":
+            texts.append(c.get("text", ""))
+        elif t == "image":
+            src = c.get("source") or {}
+            if src.get("type") == "base64" and src.get("data"):
+                mt = src.get("media_type") or "image/png"
+                images.append(("b64image", f"data:{mt};base64,{src['data']}"))
+    return role, "\n".join(texts), images
 
 
-def _codex_text(d):
+def _codex_parts(parts, images, texts):
+    for c in parts if isinstance(parts, list) else []:
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t in ("output_text", "input_text"):
+            texts.append(c.get("text", ""))
+        elif t == "input_image":
+            url = c.get("image_url") or ""
+            if url.startswith("data:image/"):
+                images.append(("b64image", url))
+            elif url:
+                images.append(("image_ref", url))
+
+
+def _codex_msg(d):
     p = d.get("payload", {})
-    if p.get("type") != "message" or p.get("role") != "assistant":
-        return ""
-    return "\n".join(c.get("text", "") for c in p.get("content", []) if c.get("type") == "output_text")
+    pt = p.get("type")
+    if pt == "message" and p.get("role") in ("assistant", "user"):
+        texts, images = [], []
+        _codex_parts(p.get("content"), images, texts)
+        return p["role"], "\n".join(texts), images
+    if pt == "custom_tool_call_output":
+        texts, images = [], []
+        _codex_parts(p.get("output"), images, texts)
+        if images:
+            return "assistant", "\n".join(texts), images
+    return None, "", []
 
 
-def _agy_text(d):
-    return d.get("content") or ""
+def _agy_msg(d):
+    role = "assistant" if d.get("type") == "PLANNER_RESPONSE" else "user"
+    return role, d.get("content") or "", []
 
 
-_TEXT_EXTRACTORS = {
-    "assistant": _claude_text,
-    "response_item": _codex_text,
-    "PLANNER_RESPONSE": _agy_text,
+_MSG_EXTRACTORS = {
+    "assistant": _claude_msg,
+    "user": _claude_msg,
+    "response_item": _codex_msg,
+    "PLANNER_RESPONSE": _agy_msg,
+    "USER_INPUT": _agy_msg,
 }
 
 
-def assistant_texts(path):
+def session_messages(path):
     with open(path, errors="replace") as f:
         for line in f:
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
-            fn = _TEXT_EXTRACTORS.get(d.get("type"))
+            fn = _MSG_EXTRACTORS.get(d.get("type"))
             if fn is None:
                 continue
-            text = fn(d)
-            if text:
-                yield text
+            role, text, images = fn(d)
+            if role and (text or images):
+                yield role, text, images
+
+
+def assistant_texts(path):
+    for role, text, _ in session_messages(path):
+        if role == "assistant" and text:
+            yield text
 
 
 def blocks_from_session(path, all_blocks):
@@ -508,7 +557,7 @@ def cmd_watch(args):
         srv.shutdown()
 
 
-SHOT_SCALE = 2
+SHOT_SCALE = 1
 _HTML_HEAD = '<!DOCTYPE html><html><head><meta charset="utf-8"></head>\n<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">'
 _MERMAID_SVG_FIX_JS = """for (const svg of document.querySelectorAll("#d svg")) {
     const vb = svg.viewBox.baseVal;
@@ -584,7 +633,7 @@ function capturePng(win, web, spin, scale, output, prefix) {
 
   const snap = $.WKSnapshotConfiguration.alloc.init;
   snap.rect = $.NSMakeRect(0, 0, w, h);
-  snap.snapshotWidth = w * scale;
+  snap.snapshotWidth = Math.min(w * scale, 2400);
   let image = null, done = false;
   web.takeSnapshotWithConfigurationCompletionHandler(snap, (img, err) => { image = img; done = true; });
   while (!done && Date.now() < deadline) spin(0.015);
@@ -985,25 +1034,15 @@ def find_images(text, cwd):
     found, seen = [], set()
     for rx in IMAGE_REFS:
         for m in rx.finditer(text):
-            ref = m.group(1).strip().strip("'\"")
-            if ref.startswith("file://"):
-                from urllib.parse import unquote
-                ref = unquote(ref[7:])
-            if not re.search(r"\." + IMAGE_EXT + r"$", ref, re.I) or "://" in ref:
-                continue
-            path = os.path.expanduser(ref)
-            if not os.path.isabs(path):
-                if not cwd:
-                    continue
-                path = os.path.join(cwd, path)
-            path = os.path.normpath(path)
-            if path not in seen and os.path.isfile(path):
+            path = _resolve_image_ref(m.group(1), cwd)
+            if path and path not in seen:
                 seen.add(path)
                 found.append((m.start(1), path))
     return found
 
 
 class SessionItem(NamedTuple):
+    role: str
     answer: int
     answers: int
     index: int
@@ -1012,16 +1051,43 @@ class SessionItem(NamedTuple):
     value: str
 
 
+def _resolve_image_ref(ref, cwd):
+    ref = ref.strip().strip("'\"")
+    if ref.startswith("file://"):
+        from urllib.parse import unquote
+        ref = unquote(ref[7:])
+    if not re.search(r"\." + IMAGE_EXT + r"$", ref, re.I) or "://" in ref:
+        return None
+    path = os.path.expanduser(ref)
+    if not os.path.isabs(path):
+        if not cwd:
+            return None
+        path = os.path.join(cwd, path)
+    path = os.path.normpath(path)
+    return path if os.path.isfile(path) else None
+
+
 def session_items(path):
     cwd = session_cwd(path)
     groups = []
-    for text in assistant_texts(path):
-        refs = [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
+    for role, text, inline in session_messages(path):
+        refs = []
+        if role == "assistant":
+            refs += [(m.start(), "mermaid", m.group(2)) for m in FENCE.finditer(text)]
         refs += [(at, "image", p) for at, p in find_images(text, cwd)]
+        offset = len(text)
+        for kind, val in inline:
+            if kind == "b64image":
+                refs.append((offset, "b64image", val))
+            elif kind == "image_ref":
+                resolved = _resolve_image_ref(val, cwd)
+                if resolved:
+                    refs.append((offset, "image", resolved))
+            offset += 1
         if refs:
-            groups.append([(kind, value) for _, kind, value in sorted(refs)])
-    return [SessionItem(a, len(groups), i, len(g), kind, value)
-            for a, g in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
+            groups.append((role, [(kind, value) for _, kind, value in sorted(refs)]))
+    return [SessionItem(role, a, len(groups), i, len(g), kind, value)
+            for a, (role, g) in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
 
 
 MAX_IMAGE_PX = 2400
@@ -1098,12 +1164,57 @@ def image_png(path, cache_dir, cached_only=False):
     return (dest, None) if err is None else (None, err)
 
 
+def b64_image_png(data_uri, cache_dir, cached_only=False):
+    h = hashlib.sha1(f"{data_uri}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
+    dest = os.path.join(cache_dir, f"usr-{h}.png")
+    if os.path.exists(dest):
+        return dest, None
+    if cached_only:
+        return None, None
+    import base64
+    header, _, b64 = data_uri.partition(",")
+    if not b64:
+        return None, "invalid inline image"
+    try:
+        raw = base64.b64decode(b64)
+    except Exception as e:
+        return None, str(e)
+    os.makedirs(cache_dir, exist_ok=True)
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        w = int.from_bytes(raw[16:20], "big")
+        h_px = int.from_bytes(raw[20:24], "big")
+        if max(w, h_px) <= MAX_IMAGE_PX:
+            with open(dest, "wb") as f:
+                f.write(raw)
+            return dest, None
+    ext = "png"
+    m = re.match(r"data:image/([A-Za-z0-9+.-]+)", header)
+    if m:
+        ext = m.group(1).split("+")[0].lower()
+        if ext == "jpeg":
+            ext = "jpg"
+    tmp = os.path.join(cache_dir, f"usr-{h}.raw.{ext}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        fn = IMAGE_CONVERTERS.get(sys.platform)
+        err = fn(tmp, dest) if fn else f"images are not supported on {sys.platform} yet"
+        return (dest, None) if err is None else (None, err)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def item_png(kind, value, cache_dir, cached_only=False):
     if kind == "mermaid":
         png = png_path(value, cache_dir)
         if os.path.exists(png):
             return png, None
         return (None, None) if cached_only else render_png(value, cache_dir, png=png)
+    if kind == "b64image":
+        return b64_image_png(value, cache_dir, cached_only=cached_only)
     return image_png(value, cache_dir, cached_only=cached_only)
 
 
@@ -1198,8 +1309,14 @@ def cmd_view(args):
                           at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())])
             return
         item = items[idx]
-        label = "mermaid" if item.kind == "mermaid" else os.path.basename(item.value)
-        head = f"\x1b[1mpreview\x1b[0m  answer {item.answer}/{item.answers} · {item.index}/{item.in_answer}  \x1b[2m{label}\x1b[0m"
+        if item.kind == "mermaid":
+            label = "mermaid"
+        elif item.kind == "b64image":
+            label = "pasted image"
+        else:
+            label = os.path.basename(item.value)
+        turn = "you" if item.role == "user" else "answer"
+        head = f"\x1b[1mpreview\x1b[0m  {turn} {item.answer}/{item.answers} · {item.index}/{item.in_answer}  \x1b[2m{label}\x1b[0m"
         hint = "← → move · o open · q close"
         base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
         cache_dir = session_cache_dir(st["sess"])
