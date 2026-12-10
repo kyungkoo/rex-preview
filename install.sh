@@ -1,23 +1,20 @@
 #!/bin/bash
-# Install rex-preview and bind Shift+Cmd+M in Rex to toggle the preview pane.
-#   ./install.sh            install (or update) on this Mac
-#   ./install.sh --uninstall
 set -euo pipefail
 
 NAME="rex-preview"
 SRC="$(cd "$(dirname "$0")" && pwd)/$NAME"
-APP="${XDG_DATA_HOME:-$HOME/.local/share}/$NAME"   # program and mermaid.js
-BIN="$HOME/.local/bin"                             # command link
+APP="${XDG_DATA_HOME:-$HOME/.local/share}/$NAME"
+BIN="$HOME/.local/bin"
 CONF="${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"
-LUA="$(dirname "$CONF")/$NAME.lua"                 # the Rex action, loaded by init.lua
+LUA="$(dirname "$CONF")/$NAME.lua"
 REQUIRE="require(\"$NAME\")"
 
-edit_conf() {  # $1: awk program run over init.lua in place
+edit_conf() {
   [ -f "$CONF" ] || return 0
   /usr/bin/awk "$1" "$CONF" > "$CONF.$NAME.tmp" && mv "$CONF.$NAME.tmp" "$CONF"
 }
 
-remove_old() {  # earlier versions: mmd, and blocks pasted into init.lua
+remove_old() {
   if [ -f "$BIN/mmd" ] && grep -q "mermaid" "$BIN/mmd" 2>/dev/null; then
     rm -f "$BIN/mmd"   # only ours, not MultiMarkdown's mmd
   fi
@@ -55,9 +52,28 @@ ln -sf "$APP/$NAME" "$BIN/$NAME"
 echo "Installed $APP/$NAME (command: $BIN/$NAME)"
 
 cat > "$LUA" <<EOF
--- rex-preview: Shift+Cmd+M toggles the preview pane beside the focused pane.
 -- Written by rex-preview's install.sh; loaded from init.lua with $REQUIRE.
 local LABELS = { preview = true, mermaid = true }
+local AGENT_FLAGS = {
+  { "claude", "--claude" },
+  { "codex", "--codex" },
+  { "agy", "--agy" },
+  { "antigravity", "--agy" },
+}
+
+local function detect_agent(sid, bid)
+  local cwd = os.getenv("HOME") or "/"
+  if not bid then return cwd, nil end
+  local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
+  local fg = ok and proc and proc.foreground
+  if not fg then return cwd, nil end
+  if fg.cwd and fg.cwd ~= "" then cwd = fg.cwd end
+  local name = ((fg.argv0 or "") .. " " .. (fg.invoked_path or "")):lower()
+  for _, pair in ipairs(AGENT_FLAGS) do
+    if name:find(pair[1], 1, true) then return cwd, pair[2] end
+  end
+  return cwd, nil
+end
 
 rex.action{
   name     = "rex_preview_pane",
@@ -90,20 +106,7 @@ rex.action{
       if closed then return end
     end
 
-    local cwd = os.getenv("HOME") or "/"
-    local flag
-    if bid then
-      local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", { session_id = sid, block_id = bid })
-      if ok and proc and proc.foreground then
-        local fg = proc.foreground
-        if fg.cwd and fg.cwd ~= "" then cwd = fg.cwd end
-        local name = ((fg.argv0 or "") .. " " .. (fg.invoked_path or "")):lower()
-        if name:find("claude", 1, true) then flag = "--claude"
-        elseif name:find("codex", 1, true) then flag = "--codex"
-        elseif name:find("agy", 1, true) or name:find("antigravity", 1, true) then flag = "--agy"
-        end
-      end
-    end
+    local cwd, flag = detect_agent(sid, bid)
 
     local argv = { "/usr/bin/env", "python3", "$APP/$NAME", "view" }
     if flag then argv[#argv + 1] = flag end

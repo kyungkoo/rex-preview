@@ -13,7 +13,8 @@ Session choice: the most recently updated Claude/Codex/agy transcript whose cwd 
 the current directory (one-shot/watch modes fall back to the most recent one anywhere).
 Options: --claude / --codex / --agy limit the source, --session PATH picks a file.
 """
-import argparse, glob, html, http.server, json, os, re, subprocess, sys, threading, time
+import argparse, glob, hashlib, html, http.server, json, os, re, subprocess, sys, threading, time
+from typing import NamedTuple
 
 HOME = os.path.expanduser("~")
 OUT_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rex-preview")
@@ -21,18 +22,30 @@ DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".loc
 MERMAID_JS = os.path.join(DATA_DIR, "mermaid.min.js")
 MERMAID_VERSION = os.path.join(DATA_DIR, "VERSION")
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
+_MERMAID_VERSION_CACHE = {"unset": True, "val": None}
+_CACHE_MAX = 256
 
 
-# ---------------------------------------------------------------- mermaid.js
+def _cache_set(cache, key, value):
+    if key not in cache and len(cache) >= _CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
 def mermaid_version():
+    if not _MERMAID_VERSION_CACHE["unset"]:
+        return _MERMAID_VERSION_CACHE["val"]
     try:
-        return open(MERMAID_VERSION).read().strip()
+        with open(MERMAID_VERSION) as f:
+            val = f.read().strip()
     except OSError:
-        return None
+        val = None
+    _MERMAID_VERSION_CACHE["unset"] = False
+    _MERMAID_VERSION_CACHE["val"] = val
+    return val
 
 
 def cmd_update(quiet=False):
-    """Fetch the latest mermaid release from npm and keep it locally."""
     import urllib.request
     say = (lambda *a: None) if quiet else print
     with urllib.request.urlopen("https://registry.npmjs.org/mermaid/latest", timeout=20) as r:
@@ -54,15 +67,21 @@ def cmd_update(quiet=False):
     os.replace(tmp, MERMAID_JS)
     with open(MERMAID_VERSION, "w") as f:
         f.write(latest + "\n")
+    _MERMAID_VERSION_CACHE["unset"] = False
+    _MERMAID_VERSION_CACHE["val"] = latest
     _stop_worker_daemon()
     say(f"rex-preview: mermaid {latest} -> {MERMAID_JS}")
 
 
-def stage_mermaid(directory):
-    """Copy mermaid.min.js next to the pages in directory (file:// pages can only read their own folder)."""
+def ensure_mermaid():
     if not os.path.exists(MERMAID_JS):
         print("rex-preview: mermaid.js not found, downloading it once...", file=sys.stderr)
         cmd_update(quiet=True)
+
+
+def stage_mermaid(directory):
+    """Copy mermaid.min.js next to the pages in directory (file:// pages can only read their own folder)."""
+    ensure_mermaid()
     os.makedirs(directory, exist_ok=True)
     dest = os.path.join(directory, "mermaid.min.js")
     src_stat = os.stat(MERMAID_JS)
@@ -94,10 +113,7 @@ def claude_files(cwd=None):
 
 
 def codex_recent_files(limit=30):
-    """Newest Codex transcript files, walking YYYY/MM/DD directories newest-first."""
     root = os.path.join(HOME, ".codex/sessions")
-    if not os.path.isdir(root):
-        return []
     found = []
     try:
         years = sorted(os.scandir(root), key=lambda e: e.name, reverse=True)
@@ -110,9 +126,12 @@ def codex_recent_files(limit=30):
                 for d in sorted(os.scandir(m.path), key=lambda e: e.name, reverse=True):
                     if not d.is_dir():
                         continue
-                    day_files = [e.path for e in os.scandir(d.path) if e.name.endswith(".jsonl")]
-                    day_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-                    found.extend(day_files)
+                    day_files = sorted(
+                        (e for e in os.scandir(d.path) if e.name.endswith(".jsonl")),
+                        key=lambda e: e.stat().st_mtime,
+                        reverse=True,
+                    )
+                    found.extend(e.path for e in day_files)
                     if len(found) >= limit:
                         return found[:limit]
     except OSError:
@@ -133,7 +152,7 @@ def codex_cwd(path):
                     break
     except Exception:
         pass
-    _CODEX_CWD_CACHE[path] = cwd
+    _cache_set(_CODEX_CWD_CACHE, path, cwd)
     return cwd
 
 
@@ -162,7 +181,6 @@ def _agy_transcript_for(conv_id):
 
 
 def _agy_summaries():
-    """Cached (conv_id, workspace_paths) from agy's SQLite DB, newest first."""
     if not os.path.isfile(AGY_DB):
         return []
     key = []
@@ -197,18 +215,20 @@ def agy_candidates(cwd):
     norm_cwd = os.path.normpath(cwd)
     local, other = [], []
     for cid, paths in _agy_summaries():
+        is_local = norm_cwd in paths
+        if not is_local and other:
+            continue
         p = _agy_transcript_for(cid)
         if not p:
             continue
-        if norm_cwd in paths:
+        if is_local:
             local.append(p)
-        elif not other:
+        else:
             other.append(p)
     return local, other
 
 
 def session_id(path):
-    """Stable short identifier for a transcript, used for its cache folder."""
     norm = os.path.normpath(path)
     parts = norm.split(os.sep)
     if ".system_generated" in parts:
@@ -225,7 +245,6 @@ def session_cache_dir(sess):
 
 
 def session_cwd(path):
-    """The folder the agent worked in, for resolving relative image paths."""
     if os.path.sep + ".system_generated" + os.path.sep in path:
         cid = session_id(path)
         for c, paths in _agy_summaries():
@@ -253,7 +272,6 @@ _HAS_ASSISTANT_CACHE = {}
 
 
 def has_assistant(path):
-    """True if the transcript has at least one assistant message (cached by stat)."""
     try:
         st = os.stat(path)
     except OSError:
@@ -263,12 +281,11 @@ def has_assistant(path):
     if cached is not None and cached[0] == sig:
         return cached[1]
     ok = next(assistant_texts(path), None) is not None
-    _HAS_ASSISTANT_CACHE[path] = (sig, ok)
+    _cache_set(_HAS_ASSISTANT_CACHE, path, (sig, ok))
     return ok
 
 
 def _pick_newest(paths):
-    """Most recently modified transcript that actually has an assistant reply (else newest)."""
     if not paths:
         return None
     ranked = sorted(paths, key=os.path.getmtime, reverse=True)
@@ -302,28 +319,42 @@ def pick_session(args, allow_fallback=True):
     return _pick_newest(fallback)
 
 
+def _claude_text(d):
+    if d.get("isSidechain"):
+        return ""
+    parts = d.get("message", {}).get("content", [])
+    return "\n".join(c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") == "text")
+
+
+def _codex_text(d):
+    p = d.get("payload", {})
+    if p.get("type") != "message" or p.get("role") != "assistant":
+        return ""
+    return "\n".join(c.get("text", "") for c in p.get("content", []) if c.get("type") == "output_text")
+
+
+def _agy_text(d):
+    return d.get("content") or ""
+
+
+_TEXT_EXTRACTORS = {
+    "assistant": _claude_text,
+    "response_item": _codex_text,
+    "PLANNER_RESPONSE": _agy_text,
+}
+
+
 def assistant_texts(path):
-    """Yield the text of each assistant message, oldest first."""
     with open(path, errors="replace") as f:
         for line in f:
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if d.get("type") == "assistant":  # Claude Code
-                if d.get("isSidechain"):
-                    continue
-                parts = d.get("message", {}).get("content", [])
-                text = "\n".join(c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") == "text")
-            elif d.get("type") == "response_item":  # Codex
-                p = d.get("payload", {})
-                if p.get("type") != "message" or p.get("role") != "assistant":
-                    continue
-                text = "\n".join(c.get("text", "") for c in p.get("content", []) if c.get("type") == "output_text")
-            elif d.get("type") == "PLANNER_RESPONSE":  # agy (Antigravity)
-                text = d.get("content") or ""
-            else:
+            fn = _TEXT_EXTRACTORS.get(d.get("type"))
+            if fn is None:
                 continue
+            text = fn(d)
             if text:
                 yield text
 
@@ -411,14 +442,24 @@ def cmd_once(args):
 
 
 def cmd_watch(args):
-    stage_mermaid(DATA_DIR)  # downloads it on first use
-    state = {"version": 0, "html": render([], "waiting…", 0), "key": None}
+    ensure_mermaid()
+    state = {"version": 0, "html": render([], "waiting…", 0), "key": None, "sess": None, "scanned": 0.0}
 
     def refresh():
-        sess = pick_session(args, allow_fallback=True)
+        now = time.monotonic()
+        sess = state["sess"]
+        if sess is None or (now - state["scanned"] >= 5.0):
+            state["scanned"] = now
+            sess = pick_session(args, allow_fallback=True)
         if not sess:
             return
-        key = (sess, os.path.getmtime(sess))
+        try:
+            fs = os.stat(sess)
+        except OSError:
+            state["sess"] = None
+            return
+        state["sess"] = sess
+        key = (sess, fs.st_mtime_ns, fs.st_size)
         if key == state["key"]:
             return
         state["key"] = key
@@ -467,39 +508,46 @@ def cmd_watch(args):
         srv.shutdown()
 
 
-# ---------------------------------------------------------------- terminal pane
-SHOT_SCALE = 2  # PNG is rendered at 2x the page size (x the display backing scale)
-SHOT_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
-<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">
-<pre class="mermaid">{src}</pre></div>
-<script src="mermaid.min.js"></script>
-<script type="module">
-mermaid.initialize({{startOnLoad:false, securityLevel:"strict"}});
-try {{
-  await mermaid.run();
-  // mermaid shrinks the SVG to its container (useMaxWidth); restore the natural size.
-  for (const svg of document.querySelectorAll("#d svg")) {{
+SHOT_SCALE = 2
+_HTML_HEAD = '<!DOCTYPE html><html><head><meta charset="utf-8"></head>\n<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px">'
+_MERMAID_SVG_FIX_JS = """for (const svg of document.querySelectorAll("#d svg")) {
     const vb = svg.viewBox.baseVal;
-    if (vb && vb.width) {{
+    if (vb && vb.width) {
       svg.style.maxWidth = "none";
       svg.setAttribute("width", vb.width);
       svg.setAttribute("height", vb.height);
-    }}
-  }}
+    }
+  }
   const r = document.getElementById("d").getBoundingClientRect();
-  document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);
-}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}
-</script></body></html>"""
+  document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);"""
 
+SHOT_HTML = (
+    _HTML_HEAD + '\n<pre class="mermaid">{src}</pre></div>\n<script src="mermaid.min.js"></script>\n'
+    '<script type="module">\nmermaid.initialize({{startOnLoad:false, securityLevel:"strict"}});\ntry {{\n'
+    '  await mermaid.run();\n  // mermaid shrinks the SVG to its container (useMaxWidth); restore the natural size.\n  '
+    + _MERMAID_SVG_FIX_JS.replace("{", "{{").replace("}", "}}")
+    + '\n}} catch (e) {{ document.title = "ERR:" + (e.message || e); }}\n</script></body></html>'
+)
 
-WEBKIT_JS = r"""// osascript -l JavaScript render.js IN.html OUT.png
-ObjC.import('Cocoa');
+WORKER_HTML = (
+    _HTML_HEAD + '</div>\n<script src="mermaid.min.js"></script>\n<script>\n'
+    'mermaid.initialize({startOnLoad:false, securityLevel:"strict"});\n'
+    'window.__renderMermaid = async function(src) {\n  document.title = "BUSY";\n'
+    '  const d = document.getElementById("d");\n  d.innerHTML = "";\n'
+    '  const pre = document.createElement("pre");\n  pre.className = "mermaid";\n'
+    '  pre.textContent = src;\n  d.appendChild(pre);\n  try {\n    await mermaid.run({nodes:[pre]});\n    '
+    + _MERMAID_SVG_FIX_JS
+    + '\n  } catch (e) {\n    document.title = "ERR:" + (e.message || e);\n  }\n};\n'
+    'document.title = "READY";\n</script></body></html>'
+)
+
+_MERMAID_TEMPLATE_HASH = hashlib.sha1((SHOT_HTML + "\n" + WORKER_HTML).encode()).hexdigest()
+
+_JXA_WINDOW_SETUP = r"""ObjC.import('Cocoa');
 ObjC.import('WebKit');
 
-function run(argv) {
-  const [input, output, scaleArg] = argv;
-  const scale = Number(scaleArg) || 1;  // snapshot width multiplier (vector re-render)
-  const app = $.NSApplication.sharedApplication;
+function makeWebView() {
+  $.NSApplication.sharedApplication;
   const cfg = $.WKWebViewConfiguration.alloc.init;
   const web = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, 1600, 1200), cfg);
   // An offscreen window so WebKit actually lays out and paints.
@@ -507,16 +555,16 @@ function run(argv) {
     $.NSMakeRect(-10000, -10000, 1600, 1200), 0, $.NSBackingStoreBuffered, false);
   win.contentView = web;
   win.orderBack(null);
-
-  const url = $.NSURL.fileURLWithPath(input);
-  web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
-
   const loop = $.NSRunLoop.currentRunLoop;
   const spin = (sec) => loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(sec));
+  return { web, spin };
+}
+
+function capturePng(web, spin, scale, output) {
   const deadline = Date.now() + 15000;
   let title = '';
   while (Date.now() < deadline) {
-    spin(0.02);
+    spin(0.015);
     title = ObjC.unwrap(web.title) || '';
     if (title.startsWith('SIZE:') || title.startsWith('ERR:')) break;
   }
@@ -528,10 +576,9 @@ function run(argv) {
   snap.snapshotWidth = w * scale;
   let image = null, done = false;
   web.takeSnapshotWithConfigurationCompletionHandler(snap, (img, err) => { image = img; done = true; });
-  while (!done && Date.now() < deadline) spin(0.02);
+  while (!done && Date.now() < deadline) spin(0.015);
   if (!image) return 'ERR:snapshot failed';
 
-  // NSImage -> PNG at the backing scale (2x on Retina).
   const rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
   png.writeToFileAtomically(output, true);
@@ -539,45 +586,18 @@ function run(argv) {
 }
 """
 
+WEBKIT_JS = _JXA_WINDOW_SETUP + r"""
+function run(argv) {
+  const [input, output, scaleArg] = argv;
+  const scale = Number(scaleArg) || 1;
+  const { web, spin } = makeWebView();
+  const url = $.NSURL.fileURLWithPath(input);
+  web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
+  return capturePng(web, spin, scale, output);
+}
+"""
 
-WORKER_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
-<body style="margin:0;background:#fff"><div id="d" style="display:inline-block;padding:12px"></div>
-<script src="mermaid.min.js"></script>
-<script>
-mermaid.initialize({startOnLoad:false, securityLevel:"strict"});
-window.__renderMermaid = async function(src) {
-  document.title = "BUSY";
-  const d = document.getElementById("d");
-  d.innerHTML = "";
-  const pre = document.createElement("pre");
-  pre.className = "mermaid";
-  pre.textContent = src;
-  d.appendChild(pre);
-  try {
-    await mermaid.run({nodes:[pre]});
-    for (const svg of d.querySelectorAll("svg")) {
-      const vb = svg.viewBox.baseVal;
-      if (vb && vb.width) {
-        svg.style.maxWidth = "none";
-        svg.setAttribute("width", vb.width);
-        svg.setAttribute("height", vb.height);
-      }
-    }
-    const r = d.getBoundingClientRect();
-    document.title = "SIZE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);
-  } catch (e) {
-    document.title = "ERR:" + (e.message || e);
-  }
-};
-document.title = "READY";
-</script></body></html>"""
-
-
-WEBKIT_WORKER_JS = r"""// Persistent macOS WebKit worker: loads mermaid.min.js once, renders JSON requests from stdin.
-ObjC.import('Cocoa');
-ObjC.import('WebKit');
-ObjC.import('Foundation');
-
+WEBKIT_WORKER_JS = "ObjC.import('Foundation');\n" + _JXA_WINDOW_SETUP + r"""
 function writeLine(fh, text) {
   const data = $.NSString.stringWithString(text + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
   fh.writeData(data);
@@ -588,17 +608,7 @@ function run(argv) {
   const scale = Number(scaleArg) || 1;
   const stdin = $.NSFileHandle.fileHandleWithStandardInput;
   const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
-
-  const app = $.NSApplication.sharedApplication;
-  const cfg = $.WKWebViewConfiguration.alloc.init;
-  const web = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, 1600, 1200), cfg);
-  const win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
-    $.NSMakeRect(-10000, -10000, 1600, 1200), 0, $.NSBackingStoreBuffered, false);
-  win.contentView = web;
-  win.orderBack(null);
-
-  const loop = $.NSRunLoop.currentRunLoop;
-  const spin = (sec) => loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(sec));
+  const { web, spin } = makeWebView();
 
   const url = $.NSURL.fileURLWithPath(workerHtml);
   web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
@@ -626,36 +636,9 @@ function run(argv) {
       if (!line) continue;
       try {
         const req = JSON.parse(line);
-        const src = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(
-          req.src_file, $.NSUTF8StringEncoding, null)) || '';
-        const js = 'window.__renderMermaid(' + JSON.stringify(src) + ');';
+        const js = 'window.__renderMermaid(' + JSON.stringify(req.src || '') + ');';
         web.evaluateJavaScriptCompletionHandler(js, (res, err) => {});
-        const deadline = Date.now() + 15000;
-        let title = '';
-        while (Date.now() < deadline) {
-          spin(0.015);
-          title = ObjC.unwrap(web.title) || '';
-          if (title.startsWith('SIZE:') || title.startsWith('ERR:')) break;
-        }
-        if (!title.startsWith('SIZE:')) {
-          writeLine(stdout, 'ERR:' + (title.replace(/^ERR:/, '') || 'timeout'));
-          continue;
-        }
-        const [w, h] = title.slice(5).split('x').map(Number);
-        const snap = $.WKSnapshotConfiguration.alloc.init;
-        snap.rect = $.NSMakeRect(0, 0, w, h);
-        snap.snapshotWidth = w * scale;
-        let image = null, done = false;
-        web.takeSnapshotWithConfigurationCompletionHandler(snap, (img, err) => { image = img; done = true; });
-        while (!done && Date.now() < deadline) spin(0.015);
-        if (!image) {
-          writeLine(stdout, 'ERR:snapshot failed');
-          continue;
-        }
-        const rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
-        const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-        png.writeToFileAtomically(req.out, true);
-        writeLine(stdout, 'OK:' + w + 'x' + h);
+        writeLine(stdout, capturePng(web, spin, scale, req.out));
       } catch (e) {
         writeLine(stdout, 'ERR:' + (e.message || e));
       }
@@ -665,9 +648,18 @@ function run(argv) {
 """
 
 
+def _write_if_changed(path, content):
+    try:
+        with open(path) as f:
+            if f.read() == content:
+                return
+    except OSError:
+        pass
+    with open(path, "w") as f:
+        f.write(content)
+
+
 class MermaidWorker:
-    """Persistent macOS WebKit worker: reuses WKWebView + mermaid.min.js across renders,
-    with periodic restart and idle auto-shutdown to keep memory bounded."""
     IDLE_SEC = 120.0
     MAX_RENDERS = 30
 
@@ -683,21 +675,16 @@ class MermaidWorker:
             return True
         stage_mermaid(OUT_DIR)
         page = os.path.join(OUT_DIR, "worker.html")
-        if not os.path.exists(page) or open(page).read() != WORKER_HTML:
-            with open(page, "w") as f:
-                f.write(WORKER_HTML)
         script = os.path.join(OUT_DIR, "worker.js")
-        if not os.path.exists(script) or open(script).read() != WEBKIT_WORKER_JS:
-            with open(script, "w") as f:
-                f.write(WEBKIT_WORKER_JS)
+        _write_if_changed(page, WORKER_HTML)
+        _write_if_changed(script, WEBKIT_WORKER_JS)
         try:
             self.proc = subprocess.Popen(
                 ["osascript", "-l", "JavaScript", script, page, str(SHOT_SCALE)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, bufsize=1,
             )
-            ready = self.proc.stdout.readline().strip()
-            if ready != "READY":
+            if self.proc.stdout.readline().strip() != "READY":
                 self.close()
                 return False
             self.count = 0
@@ -708,34 +695,24 @@ class MermaidWorker:
             return False
 
     def render(self, src, png):
-        if sys.platform != "darwin":
-            return None
-        if not self._ensure():
-            return None
+        if sys.platform != "darwin" or not self._ensure():
+            return "unavailable", None
         os.makedirs(os.path.dirname(png), exist_ok=True)
-        src_file = os.path.join(OUT_DIR, f"worker-src-{os.getpid()}.mmd")
         try:
-            with open(src_file, "w") as f:
-                f.write(src)
-            self.proc.stdin.write(json.dumps({"src_file": src_file, "out": png}) + "\n")
+            self.proc.stdin.write(json.dumps({"src": src, "out": png}) + "\n")
             self.proc.stdin.flush()
             resp = self.proc.stdout.readline().strip()
             self.count += 1
             self.last_used = time.monotonic()
             if resp.startswith("OK:") and os.path.exists(png):
-                return ""
+                return "ok", None
             if resp.startswith("ERR:"):
-                return resp[4:] or "render failed"
+                return "err", resp[4:] or "render failed"
             self.close()
-            return None
+            return "unavailable", None
         except OSError:
             self.close()
-            return None
-        finally:
-            try:
-                os.remove(src_file)
-            except OSError:
-                pass
+            return "unavailable", None
 
     def maybe_idle_close(self, now):
         if self.proc is not None and (now - self.last_used >= self.IDLE_SEC):
@@ -757,18 +734,10 @@ class MermaidWorker:
             p.wait()
 
 
-_WORKER = MermaidWorker()
-import atexit
-atexit.register(_WORKER.close)
-
-
 def render_webkit(page, png):
-    """macOS built-in WebKit through JXA: no browser needed. Returns an error or None."""
     os.makedirs(OUT_DIR, exist_ok=True)
     script = os.path.join(OUT_DIR, "render.js")
-    if not os.path.exists(script) or open(script).read() != WEBKIT_JS:
-        with open(script, "w") as f:
-            f.write(WEBKIT_JS)
+    _write_if_changed(script, WEBKIT_JS)
     try:
         r = subprocess.run(["osascript", "-l", "JavaScript", script, page, png, str(SHOT_SCALE)],
                            capture_output=True, text=True, timeout=30)
@@ -778,9 +747,6 @@ def render_webkit(page, png):
     return None if out.startswith("OK:") and os.path.exists(png) else (out.removeprefix("ERR:") or "WebKit failed")
 
 
-# One page renderer per platform: each loads an HTML page whose script sets the
-# title to SIZE:WxH (or ERR:message) and saves a PNG of that box, SHOT_SCALE times
-# its size. Windows (WebView2) and Linux (WebKitGTK) go here when supported.
 RENDERERS = {"darwin": render_webkit}
 
 
@@ -792,46 +758,47 @@ def render_page(page, png):
 
 
 def png_path(src, cache_dir):
-    """Where the PNG for this source is (or will be) cached."""
-    import hashlib
-    h = hashlib.sha1(f"{mermaid_version()}\n{SHOT_SCALE}\n{hashlib.sha1(SHOT_HTML.encode()).hexdigest()}\n{src}".encode()).hexdigest()[:16]
+    h = hashlib.sha1(f"{mermaid_version()}\n{SHOT_SCALE}\n{_MERMAID_TEMPLATE_HASH}\n{src}".encode()).hexdigest()[:16]
     return os.path.join(cache_dir, f"mmd-{h}.png")
 
 
 WORKER_SOCK = os.path.join(OUT_DIR, "worker.sock")
-WORKER_IDLE_SEC = 300.0  # shared WebKit daemon exits after 5 minutes of inactivity
+WORKER_IDLE_SEC = 300.0
+
+
+def _daemon_request(payload, timeout=25.0):
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(WORKER_SOCK)
+        s.sendall(payload)
+        resp = b""
+        while b"\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        return resp.decode(errors="ignore").strip()
 
 
 def _stop_worker_daemon():
-    import socket
-    if not os.path.exists(WORKER_SOCK):
-        return
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(1.0)
-            s.connect(WORKER_SOCK)
-            s.sendall(b'{"cmd":"stop"}\n')
-            s.recv(64)
+        _daemon_request(b'{"cmd":"stop"}\n', timeout=1.0)
     except OSError:
         pass
 
 
 def cmd_worker():
-    """Shared background daemon that keeps one WKWebView warm across pane toggles."""
     import select, signal, socket
     os.makedirs(OUT_DIR, exist_ok=True)
-    if os.path.exists(WORKER_SOCK):
-        # If another live daemon owns the socket, exit quietly.
+    try:
+        _daemon_request(b'{"cmd":"ping"}\n', timeout=0.2)
+        return
+    except OSError:
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                probe.settimeout(0.2)
-                probe.connect(WORKER_SOCK)
-                return
+            os.remove(WORKER_SOCK)
         except OSError:
-            try:
-                os.remove(WORKER_SOCK)
-            except OSError:
-                pass
+            pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         srv.bind(WORKER_SOCK)
@@ -841,15 +808,25 @@ def cmd_worker():
         srv.close()
         return
 
+    worker = MermaidWorker()
     stop = [False]
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
     signal.signal(signal.SIGINT, lambda *_: stop.__setitem__(0, True))
+    last_req = time.monotonic()
     try:
         while not stop[0]:
-            r, _, _ = select.select([srv], [], [], WORKER_IDLE_SEC)
+            now = time.monotonic()
+            worker.maybe_idle_close(now)
+            if now - last_req >= WORKER_IDLE_SEC:
+                break
+            wait = WORKER_IDLE_SEC - (now - last_req)
+            if worker.proc is not None:
+                wait = min(wait, max(0.1, worker.IDLE_SEC - (now - worker.last_used)))
+            r, _, _ = select.select([srv], [], [], wait)
             if not r:
-                break  # idle timeout: release WebKit RAM
+                continue
             conn, _ = srv.accept()
+            last_req = time.monotonic()
             with conn:
                 conn.settimeout(25.0)
                 buf = b""
@@ -865,18 +842,22 @@ def cmd_worker():
                 except ValueError:
                     conn.sendall(b"ERR:bad request\n")
                     continue
-                if req.get("cmd") == "stop":
+                cmd = req.get("cmd")
+                if cmd == "ping":
+                    conn.sendall(b"OK\n")
+                    continue
+                if cmd == "stop":
                     conn.sendall(b"OK\n")
                     break
-                err = _WORKER.render(req.get("src", ""), req.get("out", ""))
-                if err == "":
+                status, err = worker.render(req.get("src", ""), req.get("out", ""))
+                if status == "ok":
                     conn.sendall(b"OK\n")
-                elif err is not None:
+                elif status == "err":
                     conn.sendall(f"ERR:{err}\n".encode())
                 else:
                     conn.sendall(b"FAIL\n")
     finally:
-        _WORKER.close()
+        worker.close()
         srv.close()
         try:
             os.remove(WORKER_SOCK)
@@ -884,38 +865,26 @@ def cmd_worker():
             pass
 
 
-def _daemon_request(payload):
-    import socket
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(25.0)
-        s.connect(WORKER_SOCK)
-        s.sendall(payload)
-        resp = b""
-        while b"\n" not in resp:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            resp += chunk
-        return resp.decode(errors="ignore").strip()
-
-
 def render_via_daemon(src, png):
-    """Render via the shared background WebKit daemon, starting it on demand."""
     if sys.platform != "darwin":
-        return None
+        return "unavailable", None
     os.makedirs(os.path.dirname(png), exist_ok=True)
     payload = (json.dumps({"src": src, "out": png}) + "\n").encode()
     for attempt in range(2):
         try:
             resp = _daemon_request(payload)
             if resp == "OK" and os.path.exists(png):
-                return ""
+                return "ok", None
             if resp.startswith("ERR:"):
-                return resp[4:] or "render failed"
-            return None
+                return "err", resp[4:] or "render failed"
+            return "unavailable", None
         except OSError:
             if attempt > 0:
-                return None
+                return "unavailable", None
+            try:
+                os.remove(WORKER_SOCK)
+            except OSError:
+                pass
             subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__), "_worker"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -924,20 +893,19 @@ def render_via_daemon(src, png):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and not os.path.exists(WORKER_SOCK):
                 time.sleep(0.02)
-    return None
+    return "unavailable", None
 
 
-def render_png(src, cache_dir):
-    """Render one mermaid source to PNG with the platform's renderer, cached by content."""
+def render_png(src, cache_dir, png=None):
     os.makedirs(cache_dir, exist_ok=True)
-    png = png_path(src, cache_dir)
+    png = png or png_path(src, cache_dir)
     if os.path.exists(png):
         return png, None
-    w_err = render_via_daemon(src, png)
-    if w_err == "":
+    status, err = render_via_daemon(src, png)
+    if status == "ok":
         return png, None
-    if w_err is not None:
-        return None, w_err
+    if status == "err":
+        return None, err
     stage_mermaid(cache_dir)
     page = png[:-4] + ".html"
     with open(page, "w") as f:
@@ -953,7 +921,6 @@ def png_size(path):
 
 
 def term_geometry():
-    """Columns, rows, and the cell's width/height ratio."""
     import fcntl, struct, termios
     try:
         rows, cols, xpx, ypx = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
@@ -964,7 +931,6 @@ def term_geometry():
 
 
 def fit(png, cols, rows, ratio, cell_px):
-    """Largest cell box with the image's aspect that fits; never past 1:1 pixels."""
     w, h = png_size(png)
     c = cols
     r = c * ratio * h / w
@@ -995,14 +961,13 @@ def kitty_image(path, cols, rows):
 
 IMAGE_EXT = r"(?:png|jpe?g|gif|webp|heic|tiff?|bmp|svg)"
 IMAGE_REFS = [
-    re.compile(r"!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)"),               # ![alt](path), [name](path)
-    re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),          # `path with spaces.png`
+    re.compile(r"!?\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)"),
+    re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),
     re.compile(r"(?<![\w/`(\[])((?:~|\.{1,2})?/[^\s`'\"()<>\[\]]+?\." + IMAGE_EXT + r")(?![\w])", re.I),
 ]
 
 
 def find_images(text, cwd):
-    """Existing image files the text refers to, as (offset, absolute path)."""
     found, seen = [], set()
     for rx in IMAGE_REFS:
         for m in rx.finditer(text):
@@ -1024,9 +989,16 @@ def find_images(text, cwd):
     return found
 
 
+class SessionItem(NamedTuple):
+    answer: int
+    answers: int
+    index: int
+    in_answer: int
+    kind: str
+    value: str
+
+
 def session_items(path):
-    """Every diagram and image in the session, in order, as
-    (answer no., answers, no. in answer, in answer, kind, value)."""
     cwd = session_cwd(path)
     groups = []
     for text in assistant_texts(path):
@@ -1034,12 +1006,11 @@ def session_items(path):
         refs += [(at, "image", p) for at, p in find_images(text, cwd)]
         if refs:
             groups.append([(kind, value) for _, kind, value in sorted(refs)])
-    return [(a, len(groups), i, len(g), kind, value)
+    return [SessionItem(a, len(groups), i, len(g), kind, value)
             for a, g in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
 
 
-# ---------------------------------------------------------------- images
-MAX_IMAGE_PX = 2400  # larger pictures are scaled down before they go to the terminal
+MAX_IMAGE_PX = 2400
 SVG_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"></head>
 <body style="margin:0;background:#fff"><img id="d" src="{src}" style="display:block">
 <script>
@@ -1060,7 +1031,6 @@ def image_size(path):
 
 
 def convert_sips(src, dest):
-    """macOS: any picture sips reads -> PNG, at most MAX_IMAGE_PX a side."""
     w, h = image_size(src)
     cmd = ["sips", "-s", "format", "png"]
     if max(w, h) > MAX_IMAGE_PX:
@@ -1069,29 +1039,36 @@ def convert_sips(src, dest):
     return None if r.returncode == 0 and os.path.exists(dest) else (r.stderr.strip() or "cannot convert the image")
 
 
-IMAGE_CONVERTERS = {"darwin": convert_sips}  # one per platform, like RENDERERS
+IMAGE_CONVERTERS = {"darwin": convert_sips}
 
 
 def image_png_path(path, cache_dir):
-    import hashlib
     st = os.stat(path)
     h = hashlib.sha1(f"{path}\n{st.st_mtime_ns}\n{st.st_size}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
     return os.path.join(cache_dir, f"img-{h}.png")
 
 
-def image_png(path, cache_dir):
-    """A PNG the terminal can show for this picture: the file itself when it is a
-    small enough PNG, else a converted copy (cached)."""
+def _is_direct_png(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    w = int.from_bytes(head[16:20], "big")
+    h = int.from_bytes(head[20:24], "big")
+    return max(w, h) <= MAX_IMAGE_PX
+
+
+def image_png(path, cache_dir, cached_only=False):
     try:
-        with open(path, "rb") as f:
-            is_png = f.read(8) == b"\x89PNG\r\n\x1a\n"
+        if _is_direct_png(path):
+            return path, None
+        dest = image_png_path(path, cache_dir)
     except OSError as e:
         return None, str(e)
-    if is_png and max(png_size(path)) <= MAX_IMAGE_PX:
-        return path, None
-    dest = image_png_path(path, cache_dir)
     if os.path.exists(dest):
         return dest, None
+    if cached_only:
+        return None, None
     os.makedirs(cache_dir, exist_ok=True)
     if path.lower().endswith(".svg"):
         import shutil
@@ -1108,31 +1085,36 @@ def image_png(path, cache_dir):
 
 
 def item_png(kind, value, cache_dir, cached_only=False):
-    """(png, error) for a preview item; with cached_only, (None, None) if it needs work."""
     if kind == "mermaid":
         png = png_path(value, cache_dir)
         if os.path.exists(png):
             return png, None
-        return (None, None) if cached_only else render_png(value, cache_dir)
-    try:
-        if cached_only and not os.path.exists(image_png_path(value, cache_dir)):
-            with open(value, "rb") as f:
-                ready = f.read(8) == b"\x89PNG\r\n\x1a\n" and max(png_size(value)) <= MAX_IMAGE_PX
-            if not ready:
-                return None, None
-    except OSError as e:
-        return None, str(e)
-    return image_png(value, cache_dir)
+        return (None, None) if cached_only else render_png(value, cache_dir, png=png)
+    return image_png(value, cache_dir, cached_only=cached_only)
 
 
 CSI_U = re.compile(r"^\x1b\[([0-9:]+)(?:;([0-9:]*))?(?:;[0-9:]*)?u$")
 LEGACY_MOVES = {"\x1b[D": -1, "\x1bOD": -1, "\x1b[A": -1, "\x1bOA": -1, "h": -1, "k": -1,
                 "\x1b[C": 1, "\x1bOC": 1, "\x1b[B": 1, "\x1bOB": 1, "l": 1, "j": 1, " ": 1}
+KITTY_EVENT_RELEASE = 3
+KITTY_MOD_SHIFT = 1
+KITTY_MOD_CTRL = 4
+KEY_ESCAPE = 27
+
+SYNC_START = b"\x1b[?2026h"
+SYNC_END = b"\x1b[?2026l"
+ALT_SCREEN_ENTER = b"\x1b[?1049h"
+ALT_SCREEN_EXIT = b"\x1b[?1049l"
+CURSOR_HIDE = b"\x1b[?25l"
+CURSOR_SHOW = b"\x1b[?25h"
+KITTY_DISAMBIGUATE = 1
+KITTY_ALTERNATE_KEYS = 4
+KITTY_ALL_KEYS = 8
+KITTY_KB_PUSH = f"\x1b[>{KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS | KITTY_ALL_KEYS}u".encode()
+KITTY_KB_POP = b"\x1b[<u"
 
 
 def parse_key(raw):
-    """Map raw terminal input (including Kitty keyboard CSI u base-layout keys for CJK/IME)
-    to 'quit', 'open', -1 (prev), 1 (next), or None."""
     m = CSI_U.match(raw)
     if m:
         parts = [int(x) if x else 0 for x in m.group(1).split(":")]
@@ -1140,14 +1122,14 @@ def parse_key(raw):
         base = parts[2] if len(parts) >= 3 else 0
         mod_parts = [int(x) if x else 0 for x in (m.group(2) or "").split(":")]
         mods = (mod_parts[0] - 1) if (mod_parts and mod_parts[0] > 0) else 0
-        if len(mod_parts) >= 2 and mod_parts[1] == 3:  # key release
+        if len(mod_parts) >= 2 and mod_parts[1] == KITTY_EVENT_RELEASE:
             return None
         keys = {c for c in (base, cp) if c}
-        if (mods & 4) and (99 in keys or 100 in keys):  # Ctrl+C / Ctrl+D
+        if (mods & KITTY_MOD_CTRL) and (ord("c") in keys or ord("d") in keys):
             return "quit"
-        if mods & ~1:  # ignore Alt / Ctrl / Super chords
+        if mods & ~KITTY_MOD_SHIFT:
             return None
-        if 27 in keys:
+        if KEY_ESCAPE in keys:
             return "quit"
         chars = {chr(c).lower() for c in keys if 0 < c < 0x110000}
         if "q" in chars:
@@ -1177,8 +1159,7 @@ def cmd_view(args):
         return f"\x1b[{row};{col}H".encode() + text
 
     def frame(parts):
-        # synchronized output: the terminal shows the whole frame at once
-        out.write(b"\x1b[?2026h" + b"".join(parts) + b"\x1b[?2026l")
+        out.write(SYNC_START + b"".join(parts) + SYNC_END)
         out.flush()
 
     def draw():
@@ -1194,25 +1175,25 @@ def cmd_view(args):
                           at(rows // 2, max(1, (cols - len(msg)) // 2), f"\x1b[2m{msg}\x1b[0m".encode()),
                           at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())])
             return
-        a, na, i, ni, kind, value = items[idx]
-        label = "mermaid" if kind == "mermaid" else os.path.basename(value)
-        head = f"\x1b[1mpreview\x1b[0m  answer {a}/{na} · {i}/{ni}  \x1b[2m{label}\x1b[0m"
+        item = items[idx]
+        label = "mermaid" if item.kind == "mermaid" else os.path.basename(item.value)
+        head = f"\x1b[1mpreview\x1b[0m  answer {item.answer}/{item.answers} · {item.index}/{item.in_answer}  \x1b[2m{label}\x1b[0m"
         hint = "← → move · o open · q close"
         base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
         cache_dir = session_cache_dir(st["sess"])
-        png, err = item_png(kind, value, cache_dir, cached_only=True)
+        png, err = item_png(item.kind, item.value, cache_dir, cached_only=True)
         if png is None and err is None:
             frame(base + [at(rows // 2, max(1, (cols - 12) // 2), b"\x1b[2mrendering...\x1b[0m")])
-            png, err = item_png(kind, value, cache_dir)
+            png, err = item_png(item.kind, item.value, cache_dir)
         if err:
             body = [at(3, 1, f"\x1b[31mcannot show it: {err}\x1b[0m".encode())]
-            if kind == "mermaid":
-                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(value.splitlines()[:rows - 6])]
+            if item.kind == "mermaid":
+                body += [at(5 + n, 1, line.encode()) for n, line in enumerate(item.value.splitlines()[:rows - 6])]
             else:
-                body += [at(5, 1, value.encode())]
+                body += [at(5, 1, item.value.encode())]
             frame(base + body)
             return
-        st["png"] = value if kind == "image" else png
+        st["png"] = item.value if item.kind == "image" else png
         avail_r = rows - 3
         c, r = fit(png, cols - 2, avail_r, ratio, cell_px)
         top, left = 3 + (avail_r - r) // 2, 1 + (cols - c) // 2
@@ -1220,38 +1201,43 @@ def cmd_view(args):
 
     def refresh(now):
         sess = st["sess"]
-        # Fast path: only stat the active session file; re-scan for a newer session every 5s.
-        if sess is None or not os.path.exists(sess) or (now - st["scanned"] >= 5.0):
+        fs = None
+        if sess is not None and (now - st["scanned"] < 5.0):
+            try:
+                fs = os.stat(sess)
+            except OSError:
+                sess = None
+        if sess is None or (now - st["scanned"] >= 5.0):
             st["scanned"] = now
             sess = pick_session(args, allow_fallback=False)
+            fs = None
         if not sess:
             if st["sess"] is not None:
                 st.update(sess=None, key=None, items=[], idx=0, png=None, dirty=True)
             return
-        try:
-            fs = os.stat(sess)
-        except OSError:
-            return
+        if fs is None:
+            try:
+                fs = os.stat(sess)
+            except OSError:
+                return
         key = (sess, fs.st_mtime_ns, fs.st_size)
         if key == st["key"]:
             return
         st["key"] = key
         items = session_items(sess)
         old = st["items"]
-        if sess != st["sess"] or [x[4:] for x in items] != [x[4:] for x in old]:
-            new_answer = sess != st["sess"] or (items and (not old or items[-1][1] != old[-1][1]))
+        if sess != st["sess"] or [(x.kind, x.value) for x in items] != [(x.kind, x.value) for x in old]:
+            new_answer = sess != st["sess"] or (items and (not old or items[-1].answers != old[-1].answers))
             st["sess"], st["items"] = sess, items
-            if new_answer and items:  # a new answer with something to show: jump to its first item
-                st["idx"] = next(n for n, x in enumerate(items) if x[0] == items[-1][0])
+            if new_answer and items:
+                st["idx"] = next(n for n, x in enumerate(items) if x.answer == items[-1].answer)
             st["idx"] = min(st["idx"], max(0, len(items) - 1))
             st["dirty"] = True
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    # Enter alternate screen, hide cursor, and push Kitty keyboard mode
-    # (1=disambiguate | 4=alternate/base-layout keys | 8=all keys) for CJK/non-Latin layouts.
-    out.write(b"\x1b[?1049h\x1b[?25l\x1b[>13u")
+    out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
     out.flush()
     # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
     settle_until = time.monotonic() + 0.06
@@ -1270,7 +1256,7 @@ def cmd_view(args):
                     refresh(now)
                 except Exception as e:
                     print(f"rex-preview: {e}", file=sys.stderr)
-            if st["resized"] and now - st["resized"] >= 0.06:  # redraw once the resize settles
+            if st["resized"] and now - st["resized"] >= 0.06:
                 st["resized"], st["dirty"] = 0.0, True
             if st["dirty"]:
                 st["dirty"] = False
@@ -1295,8 +1281,7 @@ def cmd_view(args):
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        out.write(b"\x1b[?2026h\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2026l")
-        out.flush()
+        frame([KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
 
 
 REX_BUNDLED = os.path.expanduser(
@@ -1316,15 +1301,29 @@ def rex_json(*argv):
         return {}
 
 
-PANE_LABELS = ("preview", "mermaid")  # "mermaid": panes opened by the old mmd
+PANE_LABELS = ("preview", "mermaid")
+_AGENT_FLAGS = (
+    ("claude", "--claude"),
+    ("codex", "--codex"),
+    ("agy", "--agy"),
+    ("antigravity", "--agy"),
+)
+
+
+def _pane_agent(block, cwd):
+    fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
+    cwd = fg.get("cwd") or cwd
+    name = (fg.get("argv0", "") + " " + fg.get("invoked_path", "")).lower()
+    for token, flag in _AGENT_FLAGS:
+        if token in name:
+            return cwd, [flag]
+    return cwd, []
 
 
 def cmd_pane(args):
-    """Toggle the viewer in a Rex pane to the right of the current one (REX_BLOCK)."""
     block = os.environ.get("REX_BLOCK")
     cwd, flags = os.getcwd(), []
     if block:
-        # Pressing the key again closes the viewer of this window.
         blocks = rex_json("block", "ls", "-s", block, "--json").get("blocks", [])
         mine = next((b for b in blocks if b["block_id"] == block), None)
         if mine and mine.get("label") in PANE_LABELS:
@@ -1333,17 +1332,11 @@ def cmd_pane(args):
                  and mine and b.get("window_id") == mine.get("window_id")]
         if open_:
             sys.exit(subprocess.run([rex_bin(), "block", "close", *open_]).returncode)
-        # Follow the agent running in that pane: its folder, and Claude, Codex, or agy.
-        fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
-        cwd = fg.get("cwd") or cwd
-        name = (fg.get("argv0", "") + " " + fg.get("invoked_path", "")).lower()
         if not (args.claude or args.codex or args.agy or args.session):
-            if "claude" in name:
-                flags = ["--claude"]
-            elif "codex" in name:
-                flags = ["--codex"]
-            elif "agy" in name or "antigravity" in name:
-                flags = ["--agy"]
+            cwd, flags = _pane_agent(block, cwd)
+        else:
+            fg = rex_json("block", "call", "-b", block, "process").get("foreground") or {}
+            cwd = fg.get("cwd") or cwd
     view = [os.path.abspath(__file__), "view"] + flags + (["--all"] if args.all else []) \
         + (["--claude"] if args.claude else []) + (["--codex"] if args.codex else []) \
         + (["--agy"] if args.agy else []) \
