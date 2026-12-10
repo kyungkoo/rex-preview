@@ -15,7 +15,7 @@ Session choice: the most recently updated Claude/Codex/agy transcript whose cwd 
 the current directory (one-shot/watch modes fall back to the most recent one anywhere).
 Options: --claude / --codex / --agy limit the source, --session PATH picks a file.
 """
-import argparse, glob, hashlib, html, http.server, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, glob, hashlib, html, json, os, re, shutil, subprocess, sys, time
 from typing import NamedTuple
 
 APP_NAME = "rex-preview"
@@ -511,6 +511,7 @@ def cmd_once(args):
 
 
 def cmd_watch(args):
+    import http.server, threading
     ensure_mermaid()
     state = {"version": 0, "html": render([], "waiting…", 0), "key": None, "sess": None, "scanned": 0.0}
 
@@ -634,7 +635,7 @@ function capturePng(win, web, spin, scale, output, prefix) {
   const deadline = Date.now() + 15000;
   let title = '';
   while (Date.now() < deadline) {
-    spin(0.015);
+    spin(0.002);
     title = ObjC.unwrap(web.title) || '';
     if (title.startsWith(sizePrefix) || title.startsWith(errPrefix)) break;
   }
@@ -656,10 +657,12 @@ function capturePng(win, web, spin, scale, output, prefix) {
   snap.snapshotWidth = Math.min(w * scale, 2400);
   let image = null, done = false;
   web.takeSnapshotWithConfigurationCompletionHandler(snap, (img, err) => { image = img; done = true; });
-  while (!done && Date.now() < deadline) spin(0.015);
+  while (!done && Date.now() < deadline) spin(0.002);
   if (!image) return 'ERR:snapshot failed';
 
-  const rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
+  const cg = image.CGImageForProposedRectContextHints($(), $(), $());
+  const rep = cg ? $.NSBitmapImageRep.alloc.initWithCGImage(cg)
+    : $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
   png.writeToFileAtomically(output, true);
   return 'OK:' + w + 'x' + h;
@@ -696,7 +699,7 @@ function run(argv) {
   web.loadFileURLAllowingReadAccessToURL(url, url.URLByDeletingLastPathComponent);
   const bootDeadline = Date.now() + 15000;
   while (Date.now() < bootDeadline) {
-    spin(0.015);
+    spin(0.002);
     if ((ObjC.unwrap(web.title) || '') === 'READY') break;
   }
   if ((ObjC.unwrap(web.title) || '') !== 'READY') {
