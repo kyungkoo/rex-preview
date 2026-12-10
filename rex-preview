@@ -180,6 +180,28 @@ def _agy_transcript_for(conv_id):
     return None
 
 
+def _query_agy_summaries(path):
+    import sqlite3
+    from urllib.parse import quote
+    q = ("SELECT conversation_id, workspace_uris FROM conversation_summaries "
+         "WHERE parent_conversation_id = '' ORDER BY last_modified_time DESC LIMIT 100")
+    uri_base = "file:" + quote(path, safe="/")
+
+    def run(uri):
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            return [(cid, _parse_workspace_uris(uris)) for cid, uris in con.execute(q)]
+        finally:
+            con.close()
+
+    try:
+        return run(f"{uri_base}?mode=ro")
+    except sqlite3.OperationalError:
+        if os.path.exists(path + "-wal"):
+            raise
+        return run(f"{uri_base}?immutable=1")
+
+
 def _agy_summaries():
     if not os.path.isfile(AGY_DB):
         return []
@@ -193,17 +215,8 @@ def _agy_summaries():
     key = tuple(key)
     if key == _AGY_DB_CACHE["key"]:
         return _AGY_DB_CACHE["rows"]
-    import sqlite3
-    rows = []
     try:
-        con = sqlite3.connect(f"file:{AGY_DB}?mode=ro", uri=True, timeout=2.0)
-        try:
-            q = ("SELECT conversation_id, workspace_uris FROM conversation_summaries "
-                 "WHERE parent_conversation_id = '' ORDER BY last_modified_time DESC LIMIT 100")
-            for cid, uris in con.execute(q):
-                rows.append((cid, _parse_workspace_uris(uris)))
-        finally:
-            con.close()
+        rows = _query_agy_summaries(AGY_DB)
     except Exception:
         return _AGY_DB_CACHE["rows"]
     _AGY_DB_CACHE["key"] = key
