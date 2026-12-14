@@ -18,7 +18,7 @@ jobs:
       - name: Run tests
         run: |
           sh tests/test_install.sh
-          python3 -m unittest tests/test_lifecycle.py tests/test_agy_db.py
+          python3 -m unittest discover -s tests
 
       - name: Generate SHA-256 checksums
         run: |
