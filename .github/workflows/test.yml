@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Mermaid for WebKit tests
+        if: runner.os == 'macOS'
+        run: python3 rex-preview update --mermaid-only
+      - name: Run tests
+        run: |
+          sh tests/test_install.sh
+          python3 -m unittest discover -s tests -v

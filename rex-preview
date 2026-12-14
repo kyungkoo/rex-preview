@@ -16,7 +16,10 @@ the current directory (one-shot/watch modes fall back to the most recent one any
 Options: --claude / --codex / --agy limit the source, --session PATH picks a file.
 """
 import argparse, glob, hashlib, html, json, os, re, shutil, subprocess, sys, time
+from _thread import allocate_lock
+from functools import cached_property
 from typing import NamedTuple
+from weakref import WeakValueDictionary
 
 APP_NAME = "rex-preview"
 HOME = os.path.expanduser("~")
@@ -115,11 +118,22 @@ def claude_dir_for(cwd):
 def claude_files(cwd=None):
     if cwd is not None:
         d = claude_dir_for(cwd)
-        return glob.glob(os.path.join(d, "*.jsonl")) if os.path.isdir(d) else []
+        return glob.glob(os.path.join(d, "*.jsonl"))
     return glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl"))
 
 
-def codex_recent_files(limit=30):
+def codex_recent_files(limit=30, stats=None):
+    import heapq
+
+    def day_files(directory):
+        with os.scandir(directory) as entries:
+            for e in entries:
+                if e.name.endswith(".jsonl"):
+                    try:
+                        yield e.path, e.stat()
+                    except OSError:
+                        continue
+
     root = os.path.join(HOME, ".codex/sessions")
     found = []
     try:
@@ -133,14 +147,13 @@ def codex_recent_files(limit=30):
                 for d in sorted(os.scandir(m.path), key=lambda e: e.name, reverse=True):
                     if not d.is_dir():
                         continue
-                    day_files = sorted(
-                        (e for e in os.scandir(d.path) if e.name.endswith(".jsonl")),
-                        key=lambda e: e.stat().st_mtime,
-                        reverse=True,
-                    )
-                    found.extend(e.path for e in day_files)
+                    selected = heapq.nlargest(limit - len(found), day_files(d.path),
+                                              key=lambda pair: pair[1].st_mtime)
+                    if stats is not None:
+                        stats.update(selected)
+                    found.extend(path for path, _ in selected)
                     if len(found) >= limit:
-                        return found[:limit]
+                        return found
     except OSError:
         pass
     return found
@@ -178,11 +191,23 @@ def _parse_workspace_uris(raw):
     return out
 
 
-def _agy_transcript_for(conv_id):
+def _regular_file_stat(path):
+    import stat
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _agy_transcript_for(conv_id, stats=None):
     logs = os.path.join(AGY_DIR, "brain", conv_id, ".system_generated", "logs")
     for name in ("transcript_full.jsonl", "transcript.jsonl"):
         p = os.path.join(logs, name)
-        if os.path.isfile(p):
+        st = _regular_file_stat(p)
+        if st is not None:
+            if stats is not None:
+                stats[p] = st
             return p
     return None
 
@@ -210,16 +235,11 @@ def _query_agy_summaries(path):
 
 
 def _agy_summaries():
-    if not os.path.isfile(AGY_DB):
+    db = _regular_file_stat(AGY_DB)
+    if db is None:
         return []
-    key = []
-    for p in (AGY_DB, AGY_DB + "-wal"):
-        try:
-            st = os.stat(p)
-            key.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            key.append(None)
-    key = tuple(key)
+    wal = _regular_file_stat(AGY_DB + "-wal")
+    key = ((db.st_mtime_ns, db.st_size), (wal.st_mtime_ns, wal.st_size) if wal else None)
     if key == _AGY_DB_CACHE["key"]:
         return _AGY_DB_CACHE["rows"]
     try:
@@ -231,14 +251,14 @@ def _agy_summaries():
     return rows
 
 
-def agy_candidates(cwd):
+def agy_candidates(cwd, allow_fallback=True, stats=None):
     norm_cwd = os.path.normpath(cwd)
     local, other = [], []
     for cid, paths in _agy_summaries():
         is_local = norm_cwd in paths
-        if not is_local and other:
+        if not is_local and (not allow_fallback or other):
             continue
-        p = _agy_transcript_for(cid)
+        p = _agy_transcript_for(cid, stats)
         if not p:
             continue
         if is_local:
@@ -291,11 +311,12 @@ def _enabled_sources(args):
 _HAS_ASSISTANT_CACHE = {}
 
 
-def has_assistant(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
+def has_assistant(path, st=None):
+    if st is None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
     sig = (st.st_mtime_ns, st.st_size)
     cached = _HAS_ASSISTANT_CACHE.get(path)
     if cached is not None and cached[0] == sig:
@@ -305,14 +326,27 @@ def has_assistant(path):
     return ok
 
 
-def _pick_newest(paths):
-    if not paths:
-        return None
-    ranked = sorted(paths, key=os.path.getmtime, reverse=True)
-    for p in ranked:
-        if has_assistant(p):
-            return p
-    return ranked[0]
+def _pick_newest(paths, stats=None):
+    if stats is None:
+        stats = {}
+    ranked = []
+    for path in paths:
+        try:
+            st = stats.get(path) or os.stat(path)
+        except OSError:
+            continue
+        ranked.append((path, st))
+    ranked.sort(key=lambda pair: pair[1].st_mtime, reverse=True)
+    newest = None
+    for path, st in ranked:
+        try:
+            if has_assistant(path, st):
+                return path
+        except OSError:  # The transcript vanished after discovery.
+            continue
+        if newest is None:
+            newest = path
+    return newest
 
 
 def pick_session(args, allow_fallback=True):
@@ -320,23 +354,58 @@ def pick_session(args, allow_fallback=True):
         return args.session
     cwd = os.getcwd()
     sources = _enabled_sources(args)
+    # Share file metadata only within this scan so the next one sees changes.
+    stats = {}
     local, fallback = [], []
     if "claude" in sources:
         local += claude_files(cwd)
     if "codex" in sources:
-        for p in codex_recent_files(30):
+        for p in codex_recent_files(30, stats):
             (local if codex_cwd(p) == cwd else fallback).append(p)
     if "agy" in sources:
-        a_local, a_other = agy_candidates(cwd)
+        a_local, a_other = agy_candidates(cwd, allow_fallback, stats)
         local += a_local
         fallback += a_other
     if local:
-        return _pick_newest(local)
+        return _pick_newest(local, stats)
     if not allow_fallback:
         return None
     if "claude" in sources:
         fallback += claude_files(None)
-    return _pick_newest(fallback)
+    return _pick_newest(fallback, stats)
+
+
+class SessionPoller:
+    """Poll the active file every tick, backing off discovery when no session exists."""
+
+    def __init__(self, args, allow_fallback):
+        self.args = args
+        self.allow_fallback = allow_fallback
+        self.path = None
+        self.next_scan = 0
+        self.retry = 1
+
+    def poll(self, now):
+        if now < self.next_scan:
+            if not self.path:
+                return None, None
+            try:
+                return self.path, os.stat(self.path)
+            except OSError:
+                pass  # The active transcript disappeared. Look for a replacement now.
+        self.path = pick_session(self.args, allow_fallback=self.allow_fallback)
+        if self.path:
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                self.path = None
+            else:
+                self.next_scan = now + 5
+                self.retry = 1
+                return self.path, st
+        self.next_scan = now + self.retry
+        self.retry = min(5, self.retry * 2)
+        return None, None
 
 
 def _claude_msg(d):
@@ -435,12 +504,79 @@ def assistant_texts(path):
             yield text
 
 
+def _mermaid_blocks(text):
+    return [block for _, block in FENCE.findall(text)]
+
+
 def blocks_from_session(path, all_blocks):
-    groups = [FENCE.findall(t) for t in assistant_texts(path)]
-    groups = [[b for _, b in g] for g in groups if g]
-    if not groups:
-        return []
-    return [b for g in groups for b in g] if all_blocks else groups[-1]
+    blocks = []
+    for text in assistant_texts(path):
+        group = _mermaid_blocks(text)
+        if all_blocks:
+            blocks.extend(group)
+        elif group:
+            blocks = group
+    return blocks
+
+
+class _WatchBlocks:
+    """Keep only the active transcript's Mermaid blocks and last complete line boundary."""
+
+    def __init__(self, all_blocks):
+        self.all_blocks = all_blocks
+        self.identity = None
+        self.stamp = None
+
+    def _can_resume(self, f, identity, size, prefix):
+        if identity != self.identity or size <= self.stamp[0]:
+            return False
+        # A truncate and rewrite between polls can also look like growth.
+        # Check both ends of the committed portion without rereading the transcript.
+        if not prefix.startswith(self.prefix):
+            return False
+        f.seek(self.offset - len(self.boundary))
+        return f.read(len(self.boundary)) == self.boundary
+
+    def read(self, path, st):
+        identity = (path, st.st_dev, st.st_ino)
+        stamp = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if identity == self.identity and stamp == self.stamp:
+            return self.visible
+
+        offset, boundary, previous = 0, b"", ()
+        added, tail = [], ()
+        with open(path, "rb") as f:
+            prefix = f.read(min(4096, st.st_size))
+            if self._can_resume(f, identity, st.st_size, prefix):
+                offset, boundary, previous = self.offset, self.boundary, self.blocks
+            else:
+                f.seek(0)
+
+            # Stop at the sampled size even if the writer appends during the scan.
+            while offset < st.st_size:
+                raw = f.readline(st.st_size - offset)
+                if not raw:
+                    raise OSError("transcript truncated while reading")
+                msg = _extract_message(raw.decode("utf-8", errors="replace"))
+                group = _mermaid_blocks(msg[1]) if msg and msg[0] == "assistant" else []
+                if not raw.endswith(b"\n"):
+                    # Show valid JSON immediately, but reconsider this line on append.
+                    tail = tuple(group)
+                    break
+                offset += len(raw)
+                boundary = (boundary + raw[-128:])[-128:]
+                if group:
+                    if self.all_blocks:
+                        added.extend(group)
+                    else:
+                        added = group
+
+        self.identity, self.stamp = identity, stamp
+        self.prefix = prefix[:offset]
+        self.offset, self.boundary = offset, boundary
+        self.blocks = previous + tuple(added) if self.all_blocks else tuple(added) or previous
+        self.visible = self.blocks + tail if self.all_blocks else tail or self.blocks
+        return self.visible
 
 
 PAGE = """<!DOCTYPE html>
@@ -501,7 +637,7 @@ def open_target(target):
 def cmd_once(args):
     if args.file:
         text = sys.stdin.read() if args.file == "-" else open(args.file).read()
-        blocks, title = [b for _, b in FENCE.findall(text)], os.path.basename(args.file)
+        blocks, title = _mermaid_blocks(text), os.path.basename(args.file)
     else:
         sess = pick_session(args, allow_fallback=True)
         if not sess:
@@ -520,28 +656,19 @@ def cmd_once(args):
 def cmd_watch(args):
     import http.server, threading
     ensure_mermaid()
-    state = {"version": 0, "html": render([], "waiting…", 0), "key": None, "sess": None, "scanned": 0.0}
+    state = {"version": 0, "html": render([], "waiting…", 0)}
+    poller = SessionPoller(args, allow_fallback=True)
+    reader = _WatchBlocks(args.all)
 
     def refresh():
-        now = time.monotonic()
-        sess = state["sess"]
-        if sess is None or (now - state["scanned"] >= 5.0):
-            state["scanned"] = now
-            sess = pick_session(args, allow_fallback=True)
+        sess, fs = poller.poll(time.monotonic())
         if not sess:
             return
         try:
-            fs = os.stat(sess)
+            blocks = reader.read(sess, fs)
         except OSError:
-            state["sess"] = None
             return
-        state["sess"] = sess
-        key = (sess, fs.st_mtime_ns, fs.st_size)
-        if key == state["key"]:
-            return
-        state["key"] = key
-        blocks = blocks_from_session(sess, args.all)
-        sig = (sess, tuple(blocks))
+        sig = (sess, blocks)
         if sig != state.get("sig"):
             state["sig"] = sig
             state["version"] += 1
@@ -825,6 +952,8 @@ class MermaidWorker:
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
+        if p.stdout:
+            p.stdout.close()
 
 
 def render_webkit(page, png):
@@ -876,12 +1005,15 @@ def _worker_lock_held():
 
 
 def _spawn_worker_daemon():
+    import threading
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "_worker"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        # Reap an idle worker even if the pane remains open for hours.
+        threading.Thread(target=proc.wait, daemon=True).start()
         return True
     except OSError:
         return False
@@ -921,6 +1053,7 @@ def _stop_worker_daemon():
 
 def cmd_worker():
     import fcntl, select, signal, socket
+    from contextlib import suppress
     os.makedirs(OUT_DIR, exist_ok=True)
     lock_file = open(WORKER_LOCK, "a+")
     try:
@@ -965,7 +1098,8 @@ def cmd_worker():
                 continue
             conn, _ = srv.accept()
             last_req = time.monotonic()
-            with conn:
+            # A pane may quit while its render is still running.
+            with conn, suppress(ConnectionError, socket.timeout):
                 conn.settimeout(25.0)
                 buf = b""
                 while b"\n" not in buf and len(buf) < 4_000_000:
@@ -1098,20 +1232,42 @@ def fit(png, cols, rows, ratio, cell_px):
     return max(1, int(c)), max(1, int(r))
 
 
-def kitty_image(path, cols, rows):
-    """Send and place a PNG at the cursor in one go.
+def _image_version(path):
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
 
-    Rex drops every image's data on a screen clear (and when its placements are
-    deleted), so an image cannot be sent once and placed again later: each frame
-    sends it again, inside one synchronized update."""
-    import base64
-    data = base64.b64encode(open(path, "rb").read())
-    out = []
-    for i in range(0, len(data), 4096):
-        more = 1 if i + 4096 < len(data) else 0
-        ctrl = f"a=T,f=100,q=2,i=1,p=1,C=1,c={cols},r={rows},m={more}" if i == 0 else f"m={more}"
-        out.append(b"\x1b_G" + ctrl.encode() + b";" + data[i:i + 4096] + b"\x1b\\")
-    return b"".join(out)
+
+class KittyImage:
+    """Rex clears image data on redraw. Only the first header changes on resize."""
+
+    MAX_CACHED_BYTES = 16 * 1024 * 1024
+
+    def __init__(self):
+        self.key = self.payload = None
+
+    def parts(self, path, cols, rows):
+        key = (path, _image_version(path))
+        if key == self.key:
+            more, body = self.payload
+        else:
+            self.key = self.payload = None
+            more, body = self._encode(path)
+            if len(body) <= self.MAX_CACHED_BYTES:
+                self.key, self.payload = key, (more, body)
+        header = f"\x1b_Ga=T,f=100,q=2,i=1,p=1,C=1,c={cols},r={rows},m={more};"
+        return header.encode(), body
+
+    @staticmethod
+    def _encode(path):
+        import base64
+        with open(path, "rb") as f:
+            data = memoryview(base64.b64encode(f.read()))
+        chunks = [data[:4096]]
+        for i in range(4096, len(data), 4096):
+            chunks.append(b"\x1b\\\x1b_Gm=1;" if i + 4096 < len(data) else b"\x1b\\\x1b_Gm=0;")
+            chunks.append(data[i:i + 4096])
+        chunks.append(b"\x1b\\")
+        return int(len(data) > 4096), b"".join(chunks)
 
 
 IMAGE_EXT = r"(?:png|jpe?g|gif|webp|heic|tiff?|bmp|svg)"
@@ -1120,17 +1276,6 @@ IMAGE_REFS = [
     re.compile(r"`([^`\n]+?\." + IMAGE_EXT + r")`", re.I),
     re.compile(r"(?<![\w/`(\[])((?:~|\.{1,2})?/[^\s`'\"()<>\[\]]+?\." + IMAGE_EXT + r")(?![\w])", re.I),
 ]
-
-
-def find_images(text, cwd):
-    found, seen = [], set()
-    for rx in IMAGE_REFS:
-        for m in rx.finditer(text):
-            path = _resolve_image_ref(m.group(1), cwd)
-            if path and path not in seen:
-                seen.add(path)
-                found.append((m.start(1), path))
-    return found
 
 
 class SessionItem(NamedTuple):
@@ -1143,7 +1288,7 @@ class SessionItem(NamedTuple):
     value: str
 
 
-def _resolve_image_ref(ref, cwd):
+def _resolve_image_ref(ref, cwd, files=None):
     ref = ref.strip().strip("'\"")
     if ref.startswith("file://"):
         from urllib.parse import unquote
@@ -1156,7 +1301,11 @@ def _resolve_image_ref(ref, cwd):
             return None
         path = os.path.join(cwd, path)
     path = os.path.normpath(path)
-    return path if os.path.isfile(path) else None
+    if files is None:
+        return path if os.path.isfile(path) else None
+    if path not in files:
+        files[path] = os.path.isfile(path)
+    return path if files[path] else None
 
 
 _SESSION_ITEMS_CACHE = {}
@@ -1176,7 +1325,7 @@ def _extract_raw_refs(role, text, inline):
     b64s, inline_refs = [], []
     for kind, val in inline:
         if kind == "b64image":
-            b64s.append((offset, "b64image", val))
+            b64s.append((offset, "b64image", Base64Image(val)))
         elif kind == "image_ref":
             inline_refs.append((offset, val))
         offset += 1
@@ -1185,17 +1334,17 @@ def _extract_raw_refs(role, text, inline):
     return role, mermaids, img_candidates, b64s, inline_refs
 
 
-def _resolve_raw_group(raw_group, cwd):
+def _resolve_raw_group(raw_group, cwd, files=None):
     role, mermaids, img_candidates, b64s, inline_refs = raw_group
     refs = list(mermaids) + list(b64s)
     seen_paths = set()
     for at, raw in img_candidates:
-        resolved = _resolve_image_ref(raw, cwd)
+        resolved = _resolve_image_ref(raw, cwd, files)
         if resolved and resolved not in seen_paths:
             seen_paths.add(resolved)
             refs.append((at, "image", resolved))
     for at, val in inline_refs:
-        resolved = _resolve_image_ref(val, cwd)
+        resolved = _resolve_image_ref(val, cwd, files)
         if resolved:
             refs.append((at, "image", resolved))
     if not refs:
@@ -1219,18 +1368,20 @@ def _build_session_items(groups):
             for a, (role, g) in enumerate(groups, 1) for i, (kind, value) in enumerate(g, 1)]
 
 
-def session_items(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        _SESSION_ITEMS_CACHE.pop(path, None)
-        return []
+def session_items(path, st=None):
+    if st is None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            _SESSION_ITEMS_CACHE.pop(path, None)
+            return []
     is_agy = (os.path.sep + ".system_generated" + os.path.sep) in path
     entry = _SESSION_ITEMS_CACHE.get(path)
+    previous_cwd = entry and entry["cwd"]
     if entry is None or entry["ino"] != st.st_ino or st.st_size < entry["offset"]:
         cwd = session_cwd(path)
         entry = {"ino": st.st_ino, "offset": 0, "lines": 0, "cwd": cwd, "cwd_checked": cwd is not None,
-                 "raw_groups": [], "groups": None, "items": []}
+                 "raw_groups": [], "groups": [], "files": {}, "items": []}
         _cache_set(_SESSION_ITEMS_CACHE, path, entry)
     elif is_agy or (entry["cwd"] is None and not entry["cwd_checked"]):
         entry["cwd"] = session_cwd(path)
@@ -1239,6 +1390,7 @@ def session_items(path):
 
     cwd = entry["cwd"]
     raw_groups = entry["raw_groups"]
+    start = len(raw_groups)
     extra_raw = []
     if st.st_size > entry["offset"]:
         with open(path, "rb") as f:
@@ -1256,14 +1408,24 @@ def session_items(path):
         if tail:
             _append_raw_group(tail.decode("utf-8", errors="replace"), extra_raw)
 
-    groups = [g for g in (_resolve_raw_group(rg, cwd) for rg in raw_groups) if g is not None]
-    if groups != entry["groups"]:
-        entry["groups"] = groups
-        entry["items"] = _build_session_items(groups)
+    # Recheck even missing files, once per normalized path. Only a change in
+    # cwd or file availability can affect previously resolved groups.
+    files = {p: os.path.isfile(p) for p in entry["files"]} if previous_cwd == cwd else {}
+    groups = entry["groups"]
+    if previous_cwd != cwd or files != entry["files"]:
+        start, groups = 0, []
+    if start < len(raw_groups):
+        added = [_resolve_raw_group(rg, cwd, files) for rg in raw_groups[start:]]
+        groups = groups + [g for g in added if g is not None]
+        entry["files"] = files
+        if groups != entry["groups"]:
+            entry["groups"] = groups
+            entry["items"] = _build_session_items(groups)
     if extra_raw:
-        extra_groups = [g for g in (_resolve_raw_group(rg, cwd) for rg in extra_raw) if g is not None]
-        if extra_groups:
-            return _build_session_items(groups + extra_groups)
+        # A partial line can change before its newline arrives.
+        tail_group = _resolve_raw_group(extra_raw[0], cwd, files.copy())
+        if tail_group:
+            return _build_session_items(groups + [tail_group])
     return entry["items"]
 
 
@@ -1389,8 +1551,7 @@ IMAGE_CONVERTERS = {"darwin": convert_sips}
 
 
 def image_png_path(path, cache_dir):
-    st = os.stat(path)
-    h = hashlib.sha1(f"{path}\n{st.st_mtime_ns}\n{st.st_size}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
+    h = hashlib.sha1(f"{path}\n{_image_version(path)}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
     return os.path.join(cache_dir, f"img-{h}.png")
 
 
@@ -1430,8 +1591,22 @@ def image_png(path, cache_dir, cached_only=False):
     return (dest, None) if err is None else (None, err)
 
 
+def _b64_cache_hash(data_uri):
+    digest = hashlib.sha1(data_uri.encode())
+    digest.update(f"\n{MAX_IMAGE_PX}".encode())
+    return digest.hexdigest()[:16]
+
+
+class Base64Image(str):
+    """Keep the digest only for the lifetime of this inline image."""
+
+    @cached_property
+    def cache_hash(self):
+        return _b64_cache_hash(self)
+
+
 def b64_image_png(data_uri, cache_dir, cached_only=False):
-    h = hashlib.sha1(f"{data_uri}\n{MAX_IMAGE_PX}".encode()).hexdigest()[:16]
+    h = data_uri.cache_hash if isinstance(data_uri, Base64Image) else _b64_cache_hash(data_uri)
     dest = os.path.join(cache_dir, f"usr-{h}.png")
     if os.path.exists(dest):
         return dest, None
@@ -1482,19 +1657,16 @@ def b64_image_png(data_uri, cache_dir, cached_only=False):
             pass
 
 
-_ITEM_LOCKS = {}
-_ITEM_LOCKS_GUARD = None
+# Owners and waiters hold strong references until the last render finishes.
+_ITEM_LOCKS = WeakValueDictionary()
+_ITEM_LOCKS_GUARD = allocate_lock()
 
 
 def _item_lock(key):
-    import threading
-    global _ITEM_LOCKS_GUARD
-    if _ITEM_LOCKS_GUARD is None:
-        _ITEM_LOCKS_GUARD = threading.Lock()
     with _ITEM_LOCKS_GUARD:
         lock = _ITEM_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = allocate_lock()
             _ITEM_LOCKS[key] = lock
         return lock
 
@@ -1513,12 +1685,30 @@ def _item_png_uncached(kind, value, cache_dir, cached_only):
 def item_png(kind, value, cache_dir, cached_only=False):
     if cached_only:
         return _item_png_uncached(kind, value, cache_dir, True)
-    with _item_lock((kind, value, cache_dir)):
+    if kind == "b64image" and not isinstance(value, Base64Image):
+        value = Base64Image(value)
+    key = value.cache_hash if kind == "b64image" else value
+    with _item_lock((kind, key, cache_dir)):
         return _item_png_uncached(kind, value, cache_dir, False)
 
 
+class RenderRequest(NamedTuple):
+    args: tuple
+    version: tuple = ()
+
+    @classmethod
+    def for_item(cls, kind, value, cache_dir):
+        args = (kind, value, cache_dir)
+        if kind == "image":
+            try:
+                return cls(args, _image_version(value))
+            except OSError:
+                pass  # image_png reports the error if the file is still unavailable.
+        return cls(args)
+
+
 class Prefetcher:
-    """Background single-worker prefetcher for adjacent session items."""
+    """One render at a time. The selection supersedes queued adjacent items."""
 
     def __init__(self, render_fn=None):
         import threading
@@ -1526,22 +1716,48 @@ class Prefetcher:
         self._cond = threading.Condition()
         self._pending = []
         self._in_flight = None
+        self._wanted = self._result = None
+        self.read_fd, self.write_fd = os.pipe()
+        os.set_blocking(self.write_fd, False)
         self._stopped = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def cancel(self):
+        with self._cond:
+            self._pending.clear()
+            self._wanted = self._result = None
+
+    def request(self, kind, value, cache_dir):
+        """Return a cached or completed result, or (None, None) while rendering."""
+        key = RenderRequest.for_item(kind, value, cache_dir)
+        with self._cond:
+            if self._wanted == key:
+                if self._result is None:
+                    return None, None
+                result = self._result
+                self._wanted = self._result = None
+                return result
+            self._pending.clear()
+            self._wanted = self._result = None
+        png, err = self._render(*key.args, cached_only=True)
+        if png or err:
+            return png, err
+        with self._cond:
+            self._wanted = key
+            if key != self._in_flight:
+                self._pending = [key]
+                self._cond.notify()
+        return None, None
+
     def schedule(self, items, idx, cache_dir):
-        if not items:
-            return
         targets = []
         for j in (idx + 1, idx - 1):
             if 0 <= j < len(items):
                 it = items[j]
-                png, err = self._render(it.kind, it.value, cache_dir, cached_only=True)
-                if png is None and err is None:
-                    targets.append((it.kind, it.value, cache_dir))
+                targets.append(RenderRequest.for_item(it.kind, it.value, cache_dir))
         with self._cond:
-            if self._stopped:
+            if self._stopped or self._wanted is not None:
                 return
             self._pending = [t for t in targets if t != self._in_flight]
             if self._pending:
@@ -1557,17 +1773,28 @@ class Prefetcher:
                 key = self._pending.pop(0)
                 self._in_flight = key
             try:
-                self._render(*key)
-            except Exception:
-                pass
-            finally:
-                with self._cond:
-                    self._in_flight = None
+                result = self._render(*key.args)
+            except (Exception, SystemExit) as exc:
+                result = None, str(exc) or "render failed"
+            with self._cond:
+                self._in_flight = None
+                if not self._stopped and self._wanted == key:
+                    self._result = result
+                    try:
+                        os.write(self.write_fd, b"R")
+                    except BlockingIOError:
+                        pass  # The pipe is already readable.
+            del key
 
     def stop(self):
         with self._cond:
+            if self._stopped:
+                return
             self._stopped = True
             self._pending.clear()
+            self._wanted = self._result = None
+            os.close(self.write_fd)
+            os.close(self.read_fd)
             self._cond.notify_all()
 
 
@@ -1629,9 +1856,10 @@ def parse_key(raw):
 def cmd_view(args):
     import select, signal, termios, tty
     out = sys.stdout.buffer
+    poller = SessionPoller(args, allow_fallback=False)
+    kitty = KittyImage()
     st = {"key": None, "sess": None, "items": [], "idx": 0, "dirty": True, "png": None,
-          "resized": 0.0, "polled": 0.0, "scanned": 0.0, "title": None}
-    signal.signal(signal.SIGWINCH, lambda *_: st.update(resized=time.monotonic()))
+          "resized": 0.0, "polled": 0.0, "title": None}
 
     def set_title(title):
         if title != st["title"]:
@@ -1643,7 +1871,10 @@ def cmd_view(args):
         return f"\x1b[{row};{col}H".encode() + text
 
     def frame(parts):
-        out.write(SYNC_START + b"".join(parts) + SYNC_END)
+        out.write(SYNC_START)
+        for part in parts:
+            out.write(part)
+        out.write(SYNC_END)
         out.flush()
 
     def draw():
@@ -1653,7 +1884,9 @@ def cmd_view(args):
         sid_short = session_id(st["sess"])[:8] if st["sess"] else ""
         set_title(f"preview · {folder} ({sid_short})" if sid_short else f"preview · {folder}")
         base = [b"\x1b[2J"]  # in Rex this also drops the previous image
+        st["png"] = None
         if not items:
+            prefetcher.cancel()
             name = session_id(st["sess"]) if st["sess"] else folder
             msg = "No diagrams or images yet..." if st["sess"] else f"Waiting for a session in {folder}..."
             hint = "q close"
@@ -1673,15 +1906,15 @@ def cmd_view(args):
         hint = "← → move · o open · q close"
         base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
         cache_dir = session_cache_dir(st["sess"])
-        png, err = item_png(item.kind, item.value, cache_dir, cached_only=True)
+        png, err = prefetcher.request(item.kind, item.value, cache_dir)
         if png is None and err is None:
             frame(base + [at(rows // 2, max(1, (cols - 12) // 2), b"\x1b[2mrendering...\x1b[0m")])
-            png, err = item_png(item.kind, item.value, cache_dir)
+            return
         if err:
             body = [at(3, 1, f"\x1b[31mcannot show it: {err}\x1b[0m".encode())]
             if item.kind == "mermaid":
                 body += [at(5 + n, 1, line.encode()) for n, line in enumerate(item.value.splitlines()[:rows - 6])]
-            else:
+            elif item.kind == "image":
                 body += [at(5, 1, item.value.encode())]
             frame(base + body)
             return
@@ -1689,60 +1922,48 @@ def cmd_view(args):
         avail_r = max(1, rows - 2)
         c, r = fit(png, cols, avail_r, ratio, cell_px)
         top, left = 2 + (avail_r - r) // 2, 1 + (cols - c) // 2
-        frame(base + [at(top, left, kitty_image(png, c, r))])
+        frame(base + [at(top, left), *kitty.parts(png, c, r)])
         prefetcher.schedule(items, idx, cache_dir)
 
     def refresh(now):
-        sess = st["sess"]
-        fs = None
-        if sess is not None and (now - st["scanned"] < 5.0):
-            try:
-                fs = os.stat(sess)
-            except OSError:
-                sess = None
-        if sess is None or (now - st["scanned"] >= 5.0):
-            st["scanned"] = now
-            sess = pick_session(args, allow_fallback=False)
-            fs = None
+        sess, fs = poller.poll(now)
         if not sess:
             if st["sess"] is not None:
                 st.update(sess=None, key=None, items=[], idx=0, png=None, dirty=True)
             return
-        if fs is None:
-            try:
-                fs = os.stat(sess)
-            except OSError:
-                return
-        key = (sess, fs.st_mtime_ns, fs.st_size)
+        key = (sess, fs.st_ino, fs.st_mtime_ns, fs.st_size)
         if key == st["key"]:
             return
+        items = session_items(sess, fs)
         st["key"] = key
-        items = session_items(sess)
         old = st["items"]
-        if sess != st["sess"] or (items is not old and [(x.kind, x.value) for x in items] != [(x.kind, x.value) for x in old]):
-            new_answer = sess != st["sess"] or (items and (not old or items[-1].answers != old[-1].answers))
-            st["sess"], st["items"] = sess, items
-            if new_answer and items:
-                st["idx"] = next(n for n, x in enumerate(items) if x.answer == items[-1].answer)
-            st["idx"] = min(st["idx"], max(0, len(items) - 1))
-            st["dirty"] = True
+        switched = sess != st["sess"]
+        if not switched and (items is old or items == old):
+            return
+        if items and (switched or not old or items[-1].answers != old[-1].answers):
+            st["idx"] = len(items) - items[-1].in_answer
+        st["sess"], st["items"] = sess, items
+        st["idx"] = min(st["idx"], max(0, len(items) - 1))
+        st["dirty"] = True
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
-    tty.setcbreak(fd)
-    out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
-    out.flush()
-    warm_worker_daemon()
     prefetcher = Prefetcher()
-    # Wait briefly for Rex's initial split resize (SIGWINCH) so the first frame draws at the final size.
-    settle_until = time.monotonic() + 0.06
-    while time.monotonic() < settle_until:
-        cols, rows, _, cell_px = term_geometry()
-        if st["resized"] or (cell_px > 0 and (cols, rows) != (80, 24)):
-            st["resized"] = 0.0
-            break
-        time.sleep(0.01)
+    previous_handler = signal.signal(signal.SIGWINCH, lambda *_: st.update(resized=time.monotonic()))
+    previous_fd = signal.set_wakeup_fd(prefetcher.write_fd)
     try:
+        tty.setcbreak(fd)
+        out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
+        out.flush()
+        warm_worker_daemon()
+        # Wait briefly for Rex's initial split resize before drawing the first frame.
+        settle_until = time.monotonic() + 0.06
+        while time.monotonic() < settle_until:
+            cols, rows, _, cell_px = term_geometry()
+            if st["resized"] or (cell_px > 0 and (cols, rows) != (80, 24)):
+                st["resized"] = 0.0
+                break
+            time.sleep(0.01)
         while True:
             now = time.monotonic()
             if now - st["polled"] >= 1.0:
@@ -1760,8 +1981,11 @@ def cmd_view(args):
             wait = max(0.05, 1.0 - (now - st["polled"]))
             if st["resized"]:
                 wait = min(wait, max(0.01, 0.06 - (now - st["resized"])))
-            r, _, _ = select.select([fd], [], [], wait)
-            if not r:
+            r, _, _ = select.select([fd, prefetcher.read_fd], [], [], wait)
+            if prefetcher.read_fd in r:
+                if b"R" in os.read(prefetcher.read_fd, 4096):
+                    st["dirty"] = True
+            if fd not in r:
                 continue
             action = parse_key(os.read(fd, 32).decode(errors="ignore"))
             if action == "quit":
@@ -1775,6 +1999,8 @@ def cmd_view(args):
     except KeyboardInterrupt:
         pass
     finally:
+        signal.set_wakeup_fd(previous_fd)
+        signal.signal(signal.SIGWINCH, previous_handler)
         prefetcher.stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
         frame([b"\x1b]0;\x07", KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])

@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Regression tests for reading agy's WAL-mode conversation_summaries.db."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -9,15 +7,10 @@ import sqlite3
 import tempfile
 import unittest
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def load_rex_preview():
-    loader = importlib.machinery.SourceFileLoader("rex_preview", os.path.join(REPO, "rex-preview"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+if __package__:
+    from .rex_test_utils import load_rex_preview
+else:
+    from rex_test_utils import load_rex_preview
 
 
 def init_wal_db(db_path, rows):

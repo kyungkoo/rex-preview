@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Performance regression tests for rex-preview startup and WebKit rendering."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import struct
@@ -13,16 +11,10 @@ import time
 import unittest
 from unittest import mock
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(REPO, "rex-preview")
-
-
-def load_rex_preview():
-    loader = importlib.machinery.SourceFileLoader("rex_preview", BIN)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+if __package__:
+    from .rex_test_utils import BIN, load_rex_preview
+else:
+    from rex_test_utils import BIN, load_rex_preview
 
 
 class StartupImportTest(unittest.TestCase):
@@ -43,6 +35,11 @@ class StartupImportTest(unittest.TestCase):
 
 class WebKitJxaPerfTest(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="rex-jxa-")
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, TMPDIR=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
         self.rp = load_rex_preview()
 
     def test_jxa_polling_and_cgimage_encoding(self):
@@ -52,9 +49,12 @@ class WebKitJxaPerfTest(unittest.TestCase):
         self.assertIn("CGImageForProposedRectContextHints", self.rp._JXA_WINDOW_SETUP)
         self.assertIn("initWithCGImage", self.rp._JXA_WINDOW_SETUP)
 
-    def _reset_worker_daemon(self):
+    def _require_mermaid(self):
         if not os.path.exists(self.rp.MERMAID_JS):
             self.skipTest("mermaid.min.js not installed locally")
+        self.addCleanup(self._stop_and_wait)
+
+    def _stop_and_wait(self):
         self.rp._stop_worker_daemon()
         deadline = time.monotonic() + 2.0
         while (os.path.exists(self.rp.WORKER_SOCK) or self.rp._worker_lock_held()) and time.monotonic() < deadline:
@@ -63,7 +63,7 @@ class WebKitJxaPerfTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS WebKit only")
     def test_webkit_worker_renders_valid_png(self):
         """WebKit worker renders a valid PNG using the CGImage path."""
-        self._reset_worker_daemon()
+        self._require_mermaid()
         with tempfile.TemporaryDirectory(prefix="rex-perf-test-") as tmp:
             out_png = os.path.join(tmp, "out.png")
             status, err = self.rp.render_via_daemon("graph LR\n  A[Start] --> B[Done]\n", out_png)
@@ -77,7 +77,7 @@ class WebKitJxaPerfTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS WebKit only")
     def test_warm_worker_daemon_prewarms_webkit(self):
-        self._reset_worker_daemon()
+        self._require_mermaid()
         self.rp.warm_worker_daemon()
         deadline = time.monotonic() + 10.0
         ping_ok = False
@@ -102,19 +102,15 @@ class WebKitJxaPerfTest(unittest.TestCase):
 class WorkerDaemonLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="rex-life-")
-        self.old_tmpdir = os.environ.get("TMPDIR")
-        os.environ["TMPDIR"] = self.tmp.name
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, TMPDIR=self.tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
         self.rp = load_rex_preview()
         if not os.path.exists(self.rp.MERMAID_JS):
             self.skipTest("mermaid.min.js not installed locally")
 
-    def tearDown(self):
-        self._stop_and_wait()
-        if self.old_tmpdir is None:
-            os.environ.pop("TMPDIR", None)
-        else:
-            os.environ["TMPDIR"] = self.old_tmpdir
-        self.tmp.cleanup()
+        self.addCleanup(self._stop_and_wait)
 
     def _wait(self, cond, timeout):
         deadline = time.monotonic() + timeout

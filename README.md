@@ -87,7 +87,11 @@ Large images are scaled down to 2400 px, and `o` opens the original file.
 | `rex-preview watch` | live browser view |
 | `rex-preview notes.md` | render the mermaid blocks of a markdown file |
 
-Rendered diagrams (`mmd-<hash>.png`) and converted images (`img-<hash>.png`) are cached per session in `$TMPDIR/rex-preview/<session-id>/`; macOS removes them with its other old temporary files.
+`view` and `watch` check the active transcript once a second and process new lines incrementally. When no session is available, the interval between searches increases to a maximum of five seconds.
+
+In `view`, you can navigate or press `q` to quit while rendering is in progress. To speed up redraws on resize, the pane keeps up to 16 MiB of encoded data for the last displayed image in memory.
+
+Rendered diagrams (`mmd-<hash>.png`) and converted images (`img-<hash>.png`) are cached per session in `$TMPDIR/rex-preview/<session-id>/`. macOS removes them with its other old temporary files.
 
 ## Platforms
 
