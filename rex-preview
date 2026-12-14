@@ -18,6 +18,7 @@ Options: --claude / --codex / --agy limit the source, --session PATH picks a fil
 import argparse, glob, hashlib, html, json, os, re, shutil, subprocess, sys, time
 from _thread import allocate_lock
 from functools import cached_property
+from itertools import chain
 from typing import NamedTuple
 from weakref import WeakValueDictionary
 
@@ -1219,8 +1220,8 @@ def term_geometry():
     return cols, rows, ratio, (xpx / cols if xpx else 0)
 
 
-def fit(png, cols, rows, ratio, cell_px):
-    w, h = png_size(png)
+def fit(size, cols, rows, ratio, cell_px, zoom=100):
+    w, h = size
     c = cols
     r = c * ratio * h / w
     if r > rows:
@@ -1229,7 +1230,58 @@ def fit(png, cols, rows, ratio, cell_px):
     if cell_px and c > 2 * w / cell_px:
         c = 2 * w / cell_px
         r = c * ratio * h / w
-    return max(1, int(c)), max(1, int(r))
+    return max(1, int(c * zoom / 100)), max(1, int(r * zoom / 100))
+
+
+class Viewport:
+    """Track a window into the original PNG, without allocating a zoomed bitmap."""
+
+    def __init__(self, size, cols, rows, ratio, cell_px, zoom, center=(0.5, 0.5)):
+        self.size = size
+        self.zoom = zoom
+        self.full_cols, self.full_rows = fit(size, cols, rows, ratio, cell_px, zoom)
+        self.cols, self.rows = min(cols, self.full_cols), min(rows, self.full_rows)
+        self.left = 1 + (cols - self.cols) // 2
+        self.top = 2 + (rows - self.rows) // 2
+        self.set_center(*center)
+
+    @property
+    def can_pan(self):
+        return self.cols < self.full_cols or self.rows < self.full_rows
+
+    def set_center(self, x, y):
+        self._set_origin(x * self.full_cols - self.cols / 2, y * self.full_rows - self.rows / 2)
+
+    def _set_origin(self, x, y):
+        self.x = min(self.full_cols - self.cols, max(0, x))
+        self.y = min(self.full_rows - self.rows, max(0, y))
+
+    def move(self, dx, dy):
+        # Pulling the picture right reveals pixels to the left.
+        old = self.x, self.y
+        self._set_origin(self.x - dx, self.y - dy)
+        return old != (self.x, self.y)
+
+    def center(self):
+        return ((self.x + self.cols / 2) / self.full_cols,
+                (self.y + self.rows / 2) / self.full_rows)
+
+    def contains(self, x, y):
+        return self.left <= x < self.left + self.cols and self.top <= y < self.top + self.rows
+
+    def crop(self):
+        if not self.can_pan:
+            return ""
+        w, h = self.size
+        width = max(1, round(w * self.cols / self.full_cols))
+        height = max(1, round(h * self.rows / self.full_rows))
+        x = min(w - width, round(w * self.x / self.full_cols))
+        y = min(h - height, round(h * self.y / self.full_rows))
+        return f"x={x},y={y},w={width},h={height},"
+
+    def placement(self):
+        # Replacing the same placement keeps one image in the terminal.
+        return f"\x1b_Ga=p,q=2,i=1,p=1,c={self.cols},r={self.rows},{self.crop()}C=1;\x1b\\".encode()
 
 
 def _image_version(path):
@@ -1238,36 +1290,42 @@ def _image_version(path):
 
 
 class KittyImage:
-    """Rex clears image data on redraw. Only the first header changes on resize."""
+    """Retain at most one encoded image for full redraws. Stream larger files."""
 
     MAX_CACHED_BYTES = 16 * 1024 * 1024
+    CHUNK_BYTES = 3072  # 4096 bytes after base64 encoding
 
     def __init__(self):
         self.key = self.payload = None
 
-    def parts(self, path, cols, rows):
-        key = (path, _image_version(path))
+    def parts(self, path, cols, rows, crop=""):
+        version = _image_version(path)
+        key = (path, version)
+        size = version[-1]
+        more = int(size > self.CHUNK_BYTES)
         if key == self.key:
-            more, body = self.payload
+            body = self.payload
         else:
             self.key = self.payload = None
-            more, body = self._encode(path)
-            if len(body) <= self.MAX_CACHED_BYTES:
-                self.key, self.payload = key, (more, body)
-        header = f"\x1b_Ga=T,f=100,q=2,i=1,p=1,C=1,c={cols},r={rows},m={more};"
-        return header.encode(), body
+            body = self._encode(path, size)
+            # Include room for framing and Python object overhead per chunk.
+            chunks = (size + self.CHUNK_BYTES - 1) // self.CHUNK_BYTES
+            if chunks * (4096 + 128) <= self.MAX_CACHED_BYTES:
+                body = tuple(body)
+                self.key, self.payload = key, body
+        header = f"\x1b_Ga=T,f=100,q=2,i=1,p=1,C=1,c={cols},r={rows},{crop}m={more};"
+        return chain((header.encode(),), body)
 
-    @staticmethod
-    def _encode(path):
+    def _encode(self, path, size):
         import base64
         with open(path, "rb") as f:
-            data = memoryview(base64.b64encode(f.read()))
-        chunks = [data[:4096]]
-        for i in range(4096, len(data), 4096):
-            chunks.append(b"\x1b\\\x1b_Gm=1;" if i + 4096 < len(data) else b"\x1b\\\x1b_Gm=0;")
-            chunks.append(data[i:i + 4096])
-        chunks.append(b"\x1b\\")
-        return int(len(data) > 4096), b"".join(chunks)
+            for offset in range(0, size, self.CHUNK_BYTES):
+                data = f.read(min(size - offset, self.CHUNK_BYTES))
+                more = offset + len(data) < size and bool(data)
+                prefix = b"" if offset == 0 else f"\x1b_Gm={int(more)};".encode()
+                yield prefix + base64.b64encode(data) + b"\x1b\\"
+                if not data:
+                    break
 
 
 IMAGE_EXT = r"(?:png|jpe?g|gif|webp|heic|tiff?|bmp|svg)"
@@ -1799,6 +1857,8 @@ class Prefetcher:
 
 
 CSI_U = re.compile(r"^\x1b\[([0-9:]+)(?:;([0-9:]*))?(?:;[0-9:]*)?u$")
+MIN_ZOOM, MAX_ZOOM = 10, 400
+ZOOM_KEYS = {"-": "zoom_out", "+": "zoom_in", "=": "zoom_in", "0": "fit"}
 LEGACY_MOVES = {"\x1b[D": -1, "\x1bOD": -1, "\x1b[A": -1, "\x1bOA": -1, "h": -1, "k": -1,
                 "\x1b[C": 1, "\x1bOC": 1, "\x1b[B": 1, "\x1bOB": 1, "l": 1, "j": 1, " ": 1}
 KITTY_EVENT_RELEASE = 3
@@ -1817,6 +1877,79 @@ KITTY_ALTERNATE_KEYS = 4
 KITTY_ALL_KEYS = 8
 KITTY_KB_PUSH = f"\x1b[>{KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS | KITTY_ALL_KEYS}u".encode()
 KITTY_KB_POP = b"\x1b[<u"
+MOUSE_ON = b"\x1b[?1006h\x1b[?1002h"
+MOUSE_OFF = b"\x1b[?1002l\x1b[?1006l"
+PASTE_ON = b"\x1b[?2004h"
+PASTE_OFF = b"\x1b[?2004l"
+MOUSE_REPORT = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+INPUT_EVENT = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|[^\[O])|[^\x1b]")
+
+
+def split_input(data):
+    """A read can contain several keys/mouse reports or end partway through one."""
+    events = []
+    offset = 0
+    while offset < len(data):
+        match = INPUT_EVENT.match(data, offset)
+        if not match:
+            break
+        events.append(match.group().decode("ascii", errors="ignore"))
+        offset = match.end()
+    tail = data[offset:]
+    return events, tail if len(tail) < 128 else b""
+
+
+def zoom_toolbar(cols, zoom, can_maximize):
+    """Lay out fixed-width buttons and their 1-based mouse columns together."""
+    buttons = [("[-]", "zoom_out", zoom > MIN_ZOOM), (f"{zoom:3}%", "fit", True),
+               ("[+]", "zoom_in", zoom < MAX_ZOOM)]
+    if can_maximize and cols >= 16:
+        buttons.append(("[⛶]", "maximize", True))
+    width = sum(len(text) for text, _, _ in buttons) + len(buttons) - 1
+    if cols < width:
+        return cols + 1, "", {}
+    start = col = cols - width + 1
+    labels, targets = [], {}
+    for text, action, enabled in buttons:
+        if enabled:
+            for x in range(col, col + len(text)):
+                targets[x] = action
+        labels.append(text if enabled else f"\x1b[2m{text}\x1b[0m")
+        col += len(text) + 1
+    return start, " ".join(labels), targets
+
+
+def clip_header(text, cells):
+    import unicodedata
+    label = []
+    for char in text:
+        if not char.isprintable():
+            continue
+        cells -= 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if cells < 0:
+            break
+        label.append(char)
+    return "".join(label)
+
+
+def preview_header(item, count, space):
+    if item.kind == "mermaid":
+        label = "mermaid"
+    elif item.kind == "b64image":
+        label = "pasted image"
+    else:
+        label = os.path.basename(item.value)
+    role_tag = " · you" if item.role == "user" else ""
+    head = ""
+    if space >= len("preview  ") + len(count):
+        head = "\x1b[1mpreview\x1b[0m  "
+        space -= len("preview  ")
+    info = clip_header(f"{count}{role_tag}", space)
+    head += info
+    label = clip_header(label, space - len(info) - 2)
+    if label:
+        head += f"  \x1b[2m{label}\x1b[0m"
+    return head
 
 
 def parse_key(raw):
@@ -1841,6 +1974,9 @@ def parse_key(raw):
             return "quit"
         if "o" in chars:
             return "open"
+        for char in chars:
+            if char in ZOOM_KEYS:
+                return ZOOM_KEYS[char]
         if "h" in chars or "k" in chars:
             return -1
         if "l" in chars or "j" in chars or " " in chars:
@@ -1850,7 +1986,7 @@ def parse_key(raw):
         return "quit"
     if raw.lower() == "o":
         return "open"
-    return LEGACY_MOVES.get(raw) or LEGACY_MOVES.get(raw.lower())
+    return ZOOM_KEYS.get(raw) or LEGACY_MOVES.get(raw) or LEGACY_MOVES.get(raw.lower())
 
 
 def cmd_view(args):
@@ -1858,8 +1994,11 @@ def cmd_view(args):
     out = sys.stdout.buffer
     poller = SessionPoller(args, allow_fallback=False)
     kitty = KittyImage()
-    st = {"key": None, "sess": None, "items": [], "idx": 0, "dirty": True, "png": None,
-          "resized": 0.0, "polled": 0.0, "title": None}
+    block = os.environ.get("REX_BLOCK")
+    rex = find_rex_bin() if block else None
+    st = {"key": None, "sess": None, "items": [], "idx": 0, "zoom": 100, "dirty": True, "png": None,
+          "resized": 0.0, "polled": 0.0, "title": None, "buttons": {},
+          "viewport": None, "drag": None, "reposition": False, "open_pending": False}
 
     def set_title(title):
         if title != st["title"]:
@@ -1878,14 +2017,22 @@ def cmd_view(args):
         out.flush()
 
     def draw():
+        prev = st["viewport"]
+        full = st["dirty"] or prev is None
+        if not full and prev.zoom == st["zoom"]:
+            frame([at(prev.top, prev.left), prev.placement()])
+            return
         cols, rows, ratio, cell_px = term_geometry()
         items, idx = st["items"], st["idx"]
         folder = os.path.basename(os.getcwd()) or os.getcwd()
         sid_short = session_id(st["sess"])[:8] if st["sess"] else ""
         set_title(f"preview · {folder} ({sid_short})" if sid_short else f"preview · {folder}")
-        base = [b"\x1b[2J"]  # in Rex this also drops the previous image
-        st["png"] = None
+        # A full clear drops the image in Rex. Keep it resident for zoom and pan.
+        base = [b"\x1b[2J"] if full else [at(rows, 1, b"\x1b[2K")]
+        if full:
+            st["png"] = st["viewport"] = st["drag"] = None
         if not items:
+            st["buttons"] = {}
             prefetcher.cancel()
             name = session_id(st["sess"]) if st["sess"] else folder
             msg = "No diagrams or images yet..." if st["sess"] else f"Waiting for a session in {folder}..."
@@ -1895,22 +2042,30 @@ def cmd_view(args):
                           at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())])
             return
         item = items[idx]
-        if item.kind == "mermaid":
-            label = "mermaid"
-        elif item.kind == "b64image":
-            label = "pasted image"
-        else:
-            label = os.path.basename(item.value)
-        role_tag = " · you" if item.role == "user" else ""
-        head = f"\x1b[1mpreview\x1b[0m  {idx + 1}/{len(items)}{role_tag}  \x1b[2m{label}\x1b[0m"
-        hint = "← → move · o open · q close"
-        base += [at(1, 1, head.encode()), at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode())]
+        start, toolbar, st["buttons"] = zoom_toolbar(cols, st["zoom"], bool(rex))
+        head = preview_header(item, f"{idx + 1}/{len(items)}", start - 2)
+        base.append(at(1, 1, head.encode()))
+        if toolbar:
+            base.append(at(1, start, toolbar.encode()))
+        hint = "← → move · -/+ zoom · 0 fit · o open · q close"
+        if st["zoom"] > 100:
+            hint = "drag to pan · -/+ zoom · 0 fit · o open · q close"[:max(0, cols - 1)]
+        elif len(hint) >= cols:
+            hint = "← → · -/+ zoom · 0 fit · o · q"[:max(0, cols - 1)]
+        base.append(at(rows, max(1, cols - len(hint)), f"\x1b[2m{hint}\x1b[0m".encode()))
+        center = prev.center() if prev else (0.5, 0.5)
+        geometry = (cols, max(1, rows - 2), ratio, cell_px, st["zoom"], center)
+        if not full:
+            view = st["viewport"] = Viewport(prev.size, *geometry)
+            frame(base + [at(view.top, view.left), view.placement()])
+            return
         cache_dir = session_cache_dir(st["sess"])
         png, err = prefetcher.request(item.kind, item.value, cache_dir)
         if png is None and err is None:
             frame(base + [at(rows // 2, max(1, (cols - 12) // 2), b"\x1b[2mrendering...\x1b[0m")])
             return
         if err:
+            st["open_pending"] = False
             body = [at(3, 1, f"\x1b[31mcannot show it: {err}\x1b[0m".encode())]
             if item.kind == "mermaid":
                 body += [at(5 + n, 1, line.encode()) for n, line in enumerate(item.value.splitlines()[:rows - 6])]
@@ -1919,17 +2074,23 @@ def cmd_view(args):
             frame(base + body)
             return
         st["png"] = item.value if item.kind == "image" else png
-        avail_r = max(1, rows - 2)
-        c, r = fit(png, cols, avail_r, ratio, cell_px)
-        top, left = 2 + (avail_r - r) // 2, 1 + (cols - c) // 2
-        frame(base + [at(top, left), *kitty.parts(png, c, r)])
+        view = st["viewport"] = Viewport(png_size(png), *geometry)
+        base.append(at(view.top, view.left))
+        frame(chain(base, kitty.parts(png, view.cols, view.rows, view.crop())))
         prefetcher.schedule(items, idx, cache_dir)
+        if st["open_pending"]:
+            st["open_pending"] = False
+            open_target(st["png"])
+
+    def reset_selection():
+        st.update(png=None, viewport=None, drag=None, open_pending=False, dirty=True)
 
     def refresh(now):
         sess, fs = poller.poll(now)
         if not sess:
             if st["sess"] is not None:
-                st.update(sess=None, key=None, items=[], idx=0, png=None, dirty=True)
+                st.update(sess=None, key=None, items=[], idx=0)
+                reset_selection()
             return
         key = (sess, fs.st_ino, fs.st_mtime_ns, fs.st_size)
         if key == st["key"]:
@@ -1944,8 +2105,54 @@ def cmd_view(args):
             st["idx"] = len(items) - items[-1].in_answer
         st["sess"], st["items"] = sess, items
         st["idx"] = min(st["idx"], max(0, len(items) - 1))
-        st["dirty"] = True
+        reset_selection()
 
+    def mouse_action(report):
+        button, x, y = map(int, report.groups()[:3])
+        view = st["viewport"]
+        if report[4] == "m":
+            st["drag"] = None
+        elif button == 0:
+            st["drag"] = None
+            if y == 1:
+                return st["buttons"].get(x)
+            if view and view.can_pan and view.contains(x, y):
+                st["drag"] = x, y
+        elif button == 32 and st["drag"] and view:
+            last_x, last_y = st["drag"]
+            st["drag"] = x, y
+            if view.move(x - last_x, y - last_y):
+                st["reposition"] = True
+
+    def handle_action(action):
+        if action == "maximize" and rex:
+            try:
+                subprocess.run([rex, "zoom", "-b", block], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        elif action == "open" and st["items"]:
+            if st["png"]:
+                open_target(st["png"])
+            elif st["dirty"]:
+                # Navigation and open can arrive in the same read.
+                st["open_pending"] = True
+        elif action in ("zoom_out", "zoom_in", "fit") and st["items"]:
+            zoom = 100 if action == "fit" else st["zoom"] + (10 if action == "zoom_in" else -10)
+            zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
+            if zoom != st["zoom"]:
+                st["zoom"], st["drag"] = zoom, None
+                if zoom <= 100 and st["viewport"]:
+                    st["viewport"].set_center(0.5, 0.5)
+                st["reposition"] = True
+        elif isinstance(action, int) and st["items"]:
+            n = max(0, min(len(st["items"]) - 1, st["idx"] + action))
+            if n != st["idx"]:
+                st["idx"] = n
+                reset_selection()
+
+    pending = b""
+    pasting = False
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
     prefetcher = Prefetcher()
@@ -1953,7 +2160,7 @@ def cmd_view(args):
     previous_fd = signal.set_wakeup_fd(prefetcher.write_fd)
     try:
         tty.setcbreak(fd)
-        out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH)
+        out.write(ALT_SCREEN_ENTER + CURSOR_HIDE + KITTY_KB_PUSH + MOUSE_ON + PASTE_ON)
         out.flush()
         warm_worker_daemon()
         # Wait briefly for Rex's initial split resize before drawing the first frame.
@@ -1974,9 +2181,9 @@ def cmd_view(args):
                     print(f"rex-preview: {e}", file=sys.stderr)
             if st["resized"] and now - st["resized"] >= 0.06:
                 st["resized"], st["dirty"] = 0.0, True
-            if st["dirty"]:
-                st["dirty"] = False
+            if st["dirty"] or st["reposition"]:
                 draw()
+                st["dirty"] = st["reposition"] = False
             now = time.monotonic()
             wait = max(0.05, 1.0 - (now - st["polled"]))
             if st["resized"]:
@@ -1987,15 +2194,24 @@ def cmd_view(args):
                     st["dirty"] = True
             if fd not in r:
                 continue
-            action = parse_key(os.read(fd, 32).decode(errors="ignore"))
-            if action == "quit":
+            data = os.read(fd, 4096)
+            if not data:
                 break
-            if action == "open" and st["png"]:
-                open_target(st["png"])
-            elif isinstance(action, int) and st["items"]:
-                n = max(0, min(len(st["items"]) - 1, st["idx"] + action))
-                if n != st["idx"]:
-                    st["idx"], st["dirty"] = n, True
+            events, pending = split_input(pending + data)
+            for raw in events:
+                if raw in ("\x1b[200~", "\x1b[201~"):
+                    pasting = raw == "\x1b[200~"
+                    continue
+                if pasting:
+                    continue
+                report = MOUSE_REPORT.fullmatch(raw)
+                action = mouse_action(report) if report else parse_key(raw)
+                if action == "quit":
+                    return
+                handle_action(action)
+            # A lone Escape closes the pane, but may also start a split report.
+            if not pasting and pending == b"\x1b" and not select.select([fd], [], [], 0.05)[0]:
+                break
     except KeyboardInterrupt:
         pass
     finally:
@@ -2003,7 +2219,7 @@ def cmd_view(args):
         signal.signal(signal.SIGWINCH, previous_handler)
         prefetcher.stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        frame([b"\x1b]0;\x07", KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
+        frame([b"\x1b]0;\x07", PASTE_OFF, MOUSE_OFF, KITTY_KB_POP, CURSOR_SHOW, ALT_SCREEN_EXIT])
 
 
 REX_BUNDLED = os.path.expanduser(
