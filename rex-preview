@@ -1005,11 +1005,11 @@ def _worker_lock_held():
         return False
 
 
-def _spawn_worker_daemon():
+def _spawn_worker_daemon(prewarm=False):
     import threading
     try:
         proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "_worker"],
+            [sys.executable, os.path.abspath(__file__), "_warm_worker" if prewarm else "_worker"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -1052,7 +1052,7 @@ def _stop_worker_daemon():
         pass
 
 
-def cmd_worker():
+def cmd_worker(prewarm=False):
     import fcntl, select, signal, socket
     from contextlib import suppress
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -1079,6 +1079,12 @@ def cmd_worker():
             pass
         if sys.platform == "darwin" and os.path.exists(MERMAID_JS):
             worker.ensure()
+        if prewarm and worker.proc is not None and not stop[0]:
+            # Loading the page leaves Mermaid layout and WebKit snapshot setup cold.
+            # Only the background warm-up pays this cost before advertising readiness.
+            import tempfile
+            with tempfile.TemporaryDirectory(dir=OUT_DIR) as tmp:
+                worker.render("graph LR\n  A --> B\n", os.path.join(tmp, "warm.png"))
         if stop[0]:
             return
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1143,7 +1149,7 @@ def cmd_worker():
 def warm_worker_daemon():
     if sys.platform != "darwin" or not os.path.exists(MERMAID_JS) or _worker_lock_held():
         return
-    _spawn_worker_daemon()
+    _spawn_worker_daemon(prewarm=True)
 
 
 def render_via_daemon(src, png):
@@ -2654,8 +2660,8 @@ def main():
         cmd_update(args)
     elif args.target == "uninstall":
         cmd_uninstall()
-    elif args.target == "_worker":
-        cmd_worker()
+    elif args.target in ("_worker", "_warm_worker"):
+        cmd_worker(prewarm=args.target == "_warm_worker")
     elif args.target == "watch":
         cmd_watch(args)
     elif args.target == "pane":
