@@ -106,17 +106,22 @@ class RenderQueueTests(unittest.TestCase):
         self.assertTrue(select.select([queue.read_fd], [], [], 2)[0])
         self.assertEqual(queue.request(*key), ("new.png", None))
 
-    def test_view_accepts_navigation_and_quit_during_blocked_render(self):
-        # Run the real input loop on a PTY. The worker never finishes before exit.
+
+class ViewInputTests(unittest.TestCase):
+    IMAGE_SETUP = """
+rp.term_geometry = lambda: (80, 42, 0.5, 10)
+rp.png_size = lambda path: (800, 800)
+rp.item_png = lambda *args, **kwargs: (sys.argv[2], None)
+"""
+
+    def run_view(self, setup, steps):
+        # Run the real input loop on a PTY with two diagrams and a controlled renderer.
         script = """
 import importlib.machinery, importlib.util, os, sys, threading, types
 loader = importlib.machinery.SourceFileLoader('rp', sys.argv[1])
 rp = importlib.util.module_from_spec(importlib.util.spec_from_loader('rp', loader))
 loader.exec_module(rp)
-def blocked(*args, **kwargs):
-    os.write(1, b'worker-started')
-    threading.Event().wait(30)
-rp.render_png = blocked
+""" + setup + """
 rp.warm_worker_daemon = lambda: None
 rp.cmd_view(types.SimpleNamespace(session=sys.argv[2]))
 """
@@ -140,18 +145,209 @@ rp.cmd_view(types.SimpleNamespace(session=sys.argv[2]))
                         chunk = os.read(proc.stdout.fileno(), 4096)
                         self.assertTrue(chunk, repr(buf))
                         buf += chunk
+                    return buf
                 try:
-                    expect(b"worker-started")
-                    os.write(master, b"l")
-                    expect(b"2/2")
+                    steps(master, expect)
                     os.write(master, b"q")
+                    expect(b"\x1b[?1002l\x1b[?1006l")
                     self.assertEqual(proc.wait(timeout=3), 0)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
 
+    def test_view_accepts_navigation_and_quit_during_blocked_render(self):
+        setup = """
+def blocked(*args, **kwargs):
+    os.write(1, b'worker-started')
+    threading.Event().wait(30)
+rp.render_png = blocked
+"""
+        def steps(master, expect):
+            expect(b"worker-started")
+            os.write(master, b"l")
+            expect(b"2/2")
+
+        self.run_view(setup, steps)
+
+    def test_zoom_centres_and_persists_across_pictures(self):
+        def steps(master, expect):
+            expect(b"c=80,r=40")
+            os.write(master, b"-")
+            frame = expect(b"c=72,r=36")
+            self.assertIn(b"90%", frame)
+            self.assertIn(b"\x1b[4;5H\x1b_G", frame)
+            os.write(master, b"l")
+            frame = expect(b"c=72,r=36")
+            self.assertIn(b"2/2", frame)
+            self.assertIn(b"90%", frame)
+            os.write(master, b"\x1b[45u")
+            expect(b"c=64,r=32")
+            os.write(master, b"\x1b[61:43;2u")
+            expect(b"c=72,r=36")
+            os.write(master, b"0")
+            expect(b"c=80,r=40")
+
+        self.run_view(self.IMAGE_SETUP, steps)
+
+    def test_drag_moves_visible_crop_and_resets_on_navigation_and_fit(self):
+        def steps(master, expect):
+            size = b"c=80,r=40"
+            self.assertIn(b"\x1b_Ga=T", expect(size))
+
+            def move(keys, crop):
+                os.write(master, keys)
+                frame = expect(size + crop)
+                self.assertIn(b"\x1b_Ga=p", frame)
+                self.assertNotIn(b"\x1b_Ga=T", frame)
+                self.assertNotIn(b"\x1b[2J", frame)  # Rex drops image data on a full clear.
+                return frame
+
+            centre = b",x=200,y=200,w=400,h=400"
+            self.assertIn(b"200%", move(b"+" * 10, centre))
+            move(b"\x1b[<0;40;20M\x1b[<32;50;15M", b",x=150,y=250,w=400,h=400")
+            # Motion after release must not shift the next drag's starting point.
+            move(b"\x1b[<0;50;15m\x1b[<32;40;20M\x1b[<0;60;15M\x1b[<32;58;17M",
+                 b",x=160,y=230,w=400,h=400")
+            move(b"\x1b[<32;1;41M\x1b[<0;1;41m", b",x=400,y=0,w=400,h=400")
+
+            os.write(master, b"l")
+            frame = expect(size + centre)
+            self.assertIn(b"2/2", frame)
+            self.assertIn(b"200%", frame)
+            move(b"\x1b[<0;1;41M\x1b[<32;80;2M\x1b[<0;80;2m", b",x=0,y=400,w=400,h=400")
+            # Fit and zoom can be batched, with no intermediate frame at 100%.
+            move(b"0+", b",x=36,y=36,w=727,h=727")
+            frame = move(b"0", b"")
+            self.assertIn(b"100%", frame)
+            self.assertNotIn(b",x=", frame)
+            move(b"+" * 10, centre)
+            self.assertIn(b"400%", move(b"+" * 21, b",x=300,y=300,w=200,h=200"))
+
+        self.run_view(self.IMAGE_SETUP, steps)
+
+    def test_paste_is_ignored_and_batched_open_targets_new_selection(self):
+        setup = self.IMAGE_SETUP + """
+second = sys.argv[2] + ".second"
+with open(second, "wb") as f:
+    f.write(b"second")
+rp.item_png = lambda kind, value, *args, **kw: (second if "B-->C" in value else sys.argv[2], None)
+rp.open_target = lambda path: os.write(1, b"opened-second" if path == second else b"opened-first")
+"""
+        def steps(master, expect):
+            self.assertIn(b"\x1b[?2004h", expect(b"c=80,r=40"))
+            os.write(master, b"\x1b[200~foo+")
+            os.write(master, b"q\x1b[201~lo")
+            buf = expect(b"opened-second")
+            self.assertNotIn(b"opened-first", buf)
+            self.assertIn(b"2/2", buf)
+            self.assertIn(b"100%", buf)
+
+        self.run_view(setup, steps)
+
+    def test_click_toolbar_in_rex(self):
+        setup = self.IMAGE_SETUP + """
+os.environ["REX_BLOCK"] = "test-preview"
+rp.find_rex_bin = lambda: "test-rex"
+rp.subprocess.run = lambda argv, **kwargs: os.write(1, " ".join(argv).encode())
+"""
+        def steps(master, expect):
+            frame = expect(b"c=80,r=40")
+            self.assertIn(b"\x1b[?1006h\x1b[?1002h", frame)
+            self.assertIn(b"\x1b[1;65H[-] 100%", frame)
+            # Release, wheel, right click, a different row and a gap must not zoom.
+            os.write(master, b"\x1b[<0;66;1m\x1b[<64;66;1M\x1b[<2;66;1M\x1b[<0;66;2M\x1b[<0;68;1M")
+            os.write(master, b"\x1b[<0;66;1M\x1b[<0;66;1m")
+            self.assertIn(b"[-]  90% [+]", expect(b"c=72,r=36"))
+            os.write(master, b"\x1b[<0;75;1M")
+            expect(b"c=80,r=40")
+            os.write(master, b"\x1b[<0;75;1M")
+            self.assertIn(b"110%", expect(b"c=80,r=40,x="))
+            os.write(master, b"0")
+            expect(b"c=80,r=40")
+            os.write(master, b"--")
+            expect(b"c=64,r=32")
+            os.write(master, b"\x1b[<0;71;1M")
+            expect(b"c=80,r=40")
+            os.write(master, b"\x1b[<0;79;1M")
+            expect(b"test-rex zoom -b test-preview")
+
+        self.run_view(setup, steps)
+
+    def test_split_and_combined_input_reports(self):
+        rp = load_rex_preview()
+        events = ["\x1b[<0;66;10M", "\x1b[<32;60;11M", "\x1b[<0;60;11m", "\x1b[61:43;2u", "\x1b[D", "q"]
+        data = "".join(events).encode()
+        for i in range(len(data)):
+            before, tail = rp.split_input(data[:i])
+            after, tail = rp.split_input(tail + data[i:])
+            self.assertEqual(before + after, events)
+            self.assertFalse(tail)
+
+    def test_toolbar_handles_resize_limits_and_wide_filenames(self):
+        rp = load_rex_preview()
+        for cols in (16, 40, 120):
+            start, _, targets = rp.zoom_toolbar(cols, 400, True)
+            self.assertEqual(targets[start], "zoom_out")
+            self.assertEqual(targets[cols], "maximize")
+            self.assertNotIn("zoom_in", targets.values())
+            self.assertIn("zoom_in", rp.zoom_toolbar(cols, 390, True)[2].values())
+        _, _, targets = rp.zoom_toolbar(12, 10, False)
+        self.assertNotIn("zoom_out", targets.values())
+        self.assertNotIn("maximize", targets.values())
+        self.assertEqual(targets[12], "zoom_in")
+        self.assertEqual(rp.zoom_toolbar(11, 90, True)[2], {})
+        self.assertEqual(rp.clip_header("화면.png", 3), "화")
+
+    def test_zoom_keys_and_modifiers(self):
+        rp = load_rex_preview()
+        for key in ("+", "=", "\x1b[43u", "\x1b[61u"):
+            self.assertEqual(rp.parse_key(key), "zoom_in")
+        self.assertEqual(rp.parse_key("\x1b[48u"), "fit")
+        self.assertIsNone(rp.parse_key("\x1b[45;1:3u"))  # release
+        self.assertIsNone(rp.parse_key("\x1b[45;5u"))    # Ctrl+-
+
+    def test_zoom_scales_after_pixel_cap_and_keeps_at_least_one_cell(self):
+        rp = load_rex_preview()
+        self.assertEqual(rp.fit((100, 100), 80, 40, 0.5, 10, 50), (10, 5))
+        self.assertEqual(rp.fit((100, 100), 1, 1, 0.5, 10, 10), (1, 1))
+
+    def test_pan_only_overflowing_axes_and_preserve_focus_on_resize(self):
+        rp = load_rex_preview()
+        view = rp.Viewport((1600, 400), 80, 40, 0.5, 10, 200)
+        self.assertEqual((view.left, view.top, view.cols, view.rows), (1, 12, 80, 20))
+        self.assertFalse(view.contains(1, 11))
+        self.assertFalse(view.move(0, 10))
+        view.move(20, 0)
+        self.assertEqual(view.crop(), "x=200,y=0,w=800,h=400,")
+        resized = rp.Viewport(view.size, 120, 40, 0.5, 10, 200, view.center())
+        self.assertEqual(resized.crop(), view.crop())
+        fitted = rp.Viewport(view.size, 120, 40, 0.5, 10, 100, view.center())
+        self.assertEqual(fitted.center(), (0.5, 0.5))
+        self.assertFalse(fitted.can_pan)
+        self.assertEqual(fitted.crop(), "")
+
 
 class RedrawTests(unittest.TestCase):
+    def test_large_image_streams_in_bounded_chunks_without_retaining_payload(self):
+        rp = load_rex_preview()
+        image = rp.KittyImage()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "test.png"
+            path.write_bytes(b"small")
+            list(image.parts(path, 20, 10))
+            self.assertIsNotNone(image.payload)
+            with path.open("wb") as f:
+                f.truncate(13 * 1024 * 1024)  # Base64 alone would exceed 16 MiB.
+            parts = image.parts(path, 20, 10)
+            self.assertIn(b"m=1;", next(parts))
+            total = 0
+            for chunk in parts:
+                self.assertLessEqual(len(chunk), 4096 + 16)
+                total += len(chunk)
+            self.assertGreater(total, image.MAX_CACHED_BYTES)
+            self.assertIsNone(image.payload)
+            self.assertIsNone(image.key)
+
     def test_kitty_chunks_and_cache_invalidation(self):
         rp = load_rex_preview()
         image = rp.KittyImage()
